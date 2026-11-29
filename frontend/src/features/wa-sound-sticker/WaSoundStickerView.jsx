@@ -70,6 +70,8 @@ const RECOMMENDED_FULL_SEC = 8;
 const MAX_CLIP_DURATION_SEC = 8;
 const DEFAULT_VIDEO_CLIP_SEC = 3.5;
 const MAX_VIDEO_CLIP_SEC = 6;
+const MAX_MULTI_VIDEO_SELECT = 10;
+const MAX_QUEUE_ITEMS = 15;
 const BATCH_DELAY_MS = 1300;
 
 function formatTimeSec(sec = 0) {
@@ -775,6 +777,10 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   // ─── TAHAP 1 MODE A: GABUNG VIDEO+SOUND & MASUKKAN KE ANTREAN ───
   const handleAddModeAToQueue = async () => {
     if (isComposingStage1) return;
+    if (stickerQueue.length >= MAX_QUEUE_ITEMS) {
+      onShowToast?.('Maksimal 15 stiker per antrean agar proses tetap cepat dan tidak membebani server.', 'error');
+      return;
+    }
     if (!sourceMedia || !visualFileObj) {
       onShowToast?.('Pilih Foto atau Video di Langkah 1 terlebih dahulu.', 'error');
       return;
@@ -784,6 +790,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       return;
     }
 
+    pauseActiveMediaPreviews();
     setIsComposingStage1(true);
     try {
       validateSourceMediaDimensions(sourceMedia);
@@ -910,13 +917,13 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     }
     if (validVideoFiles.length === 0) return;
 
-    const remainingSlots = Math.max(0, 10 - multiDraftItems.length);
+    const remainingSlots = Math.max(0, MAX_MULTI_VIDEO_SELECT - multiDraftItems.length);
     if (remainingSlots === 0) {
-      onShowToast?.('Daftar cek Multi Video sudah mencapai batas 10 video.', 'error');
+      onShowToast?.(`Daftar cek Multi Video sudah mencapai batas ${MAX_MULTI_VIDEO_SELECT} video.`, 'error');
       return;
     }
     if (validVideoFiles.length > remainingSlots) {
-      onShowToast?.(`Hanya ${remainingSlots} video tambahan yang dimuat (maks 10 video agar browser HP tetap ringan).`, 'info');
+      onShowToast?.(`Hanya ${remainingSlots} video tambahan yang dimuat (maks ${MAX_MULTI_VIDEO_SELECT} video agar browser HP tetap ringan).`, 'info');
     }
 
     const chosen = validVideoFiles.slice(0, remainingSlots);
@@ -1012,6 +1019,23 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
 
   const handleUpdateDraftItem = (id, patch) => {
     setMultiDraftItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  };
+
+  // Sinkronkan perubahan Batas Potong Default ke semua video draft yang sedang aktif dicek
+  const handleChangeMultiMaxCap = (nextCapValue) => {
+    const capSec = Math.max(0.5, Math.min(MAX_VIDEO_CLIP_SEC, Number(nextCapValue) || DEFAULT_VIDEO_CLIP_SEC));
+    setMultiMaxCapSec(capSec);
+    setMultiDraftItems((prev) =>
+      prev.map((it) => {
+        const vTotal = Math.max(0.5, Number(it.videoDuration) || capSec);
+        const vStart = Math.max(0, Math.min(Math.max(0, vTotal - 0.5), Number(it.videoStartSec) || 0));
+        const nextVEnd = Number(Math.max(0.5, Math.min(vTotal, vStart + capSec)).toFixed(1));
+        const aTotal = Math.max(0.2, Number(it.totalDuration) || vTotal);
+        const aStart = Math.max(0, Math.min(Math.max(0, aTotal - 0.2), Number(it.startSec) || 0));
+        const nextAEnd = Number(Math.max(0.2, Math.min(aTotal, aStart + capSec)).toFixed(1));
+        return { ...it, videoEndSec: nextVEnd, endSec: nextAEnd };
+      })
+    );
   };
 
   const handleRemoveDraftItem = (id) => {
@@ -1120,6 +1144,11 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   const handleAddMultiDraftToQueue = () => {
     const readyItems = buildReadyQueueItemsFromDrafts();
     if (!readyItems) return;
+    if (stickerQueue.length + readyItems.length > MAX_QUEUE_ITEMS) {
+      onShowToast?.('Maksimal 15 stiker per antrean agar proses tetap cepat dan tidak membebani server.', 'error');
+      return;
+    }
+    pauseActiveMediaPreviews();
     closeDraftPreview();
     setStickerQueue((prev) => [...prev, ...readyItems]);
     setMultiDraftItems([]);
@@ -1360,6 +1389,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       return;
     }
 
+    pauseActiveMediaPreviews();
     const targets = stickerQueue.filter((it) => it.status !== 'delivered' && it.status !== 'server_ack');
     await executeSequentialSendList(targets);
   };
@@ -1368,11 +1398,16 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     if (isBatchSending) return;
     const readyItems = buildReadyQueueItemsFromDrafts();
     if (!readyItems) return;
+    if (stickerQueue.length + readyItems.length > MAX_QUEUE_ITEMS) {
+      onShowToast?.('Maksimal 15 stiker per antrean agar proses tetap cepat dan tidak membebani server.', 'error');
+      return;
+    }
     if (connectionStatus !== 'connected') {
       onShowToast?.('Tautkan WhatsApp terlebih dahulu di Koneksi WA.', 'error');
       setMobileTab('wa');
       return;
     }
+    pauseActiveMediaPreviews();
     closeDraftPreview();
     setStickerQueue((prev) => [...prev, ...readyItems]);
     setMultiDraftItems([]);
@@ -1743,6 +1778,25 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                       <span className="px-2 py-0.5 bg-white border border-black font-mono font-bold text-[10px] shrink-0">
                         Klip: {Math.max(0.5, videoEndSec - videoStartSec).toFixed(1)}s / {Number(visualFileMeta.duration).toFixed(1)}s
                       </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {[3.5, 5, 6].map((presetSec) => {
+                        const totalV = Number(visualFileMeta.duration) || presetSec;
+                        const maxReach = Math.min(totalV, videoStartSec + presetSec);
+                        const isActivePreset = Math.abs((videoEndSec - videoStartSec) - Math.min(presetSec, totalV - videoStartSec)) < 0.08;
+                        return (
+                          <button
+                            key={presetSec}
+                            type="button"
+                            onClick={() => updateSafeVideoEnd(maxReach)}
+                            className={`px-2.5 py-1 border border-black font-mono font-black text-[10px] cursor-pointer transition-colors ${
+                              isActivePreset ? 'bg-black text-yellow-300' : 'bg-white hover:bg-neutral-100 text-black'
+                            }`}
+                          >
+                            {presetSec === 6 ? '6s Maks' : `${presetSec}s`}
+                          </button>
+                        );
+                      })}
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
                       <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
@@ -2174,6 +2228,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
               {/* LIVE PREVIEW STIKER + AKSI TAMBAH ANTREAN / KIRIM LANGSUNG */}
               <WaSoundStickerPreview
                 sourceMedia={sourceMedia}
+                videoPreviewUrl={visualPreviewUrl}
                 isVideoSource={isVideoSource}
                 audioBuffer={audioBuffer}
                 waveformPeaks={waveformPeaks}
@@ -2362,7 +2417,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                     <label className="font-black uppercase text-[10px] text-neutral-700 block">Batas Potong Default:</label>
                     <select
                       value={multiMaxCapSec}
-                      onChange={(e) => setMultiMaxCapSec(Number(e.target.value))}
+                      onChange={(e) => handleChangeMultiMaxCap(e.target.value)}
                       className="w-full min-w-0 max-w-full bg-white border-2 border-black p-2 font-bold text-xs cursor-pointer min-h-[38px]"
                     >
                       <option value={3.5}>Maksimal 3.5 detik (Halus &amp; Tajam • Disarankan)</option>
@@ -2438,6 +2493,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                         </div>
                         <WaSoundStickerPreview
                           sourceMedia={activeDraftMedia.mediaEl}
+                          videoPreviewUrl={activeDraftMedia.objectUrl || ''}
                           isVideoSource={true}
                           audioBuffer={activeDraftItem.audioBuffer}
                           waveformPeaks={activeDraftItem.waveformPeaks || []}

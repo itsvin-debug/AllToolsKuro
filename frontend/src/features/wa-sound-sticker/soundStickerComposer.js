@@ -9,17 +9,38 @@ const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : nu
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
 export const MAX_VIDEO_CLIP_SEC = 6;
 export const VIDEO_COMPRESS_PASSES = [
-  { size: 352, fps: 12, quality: 0.58 },
-  { size: 304, fps: 11, quality: 0.46 },
-  { size: 272, fps: 10, quality: 0.36 },
-  { size: 240, fps: 10, quality: 0.28 },
-  { size: 224, fps: 9, quality: 0.22 },
-  { size: 192, fps: 8, quality: 0.18 }
+  { size: 320, fps: 12, quality: 0.55 },
+  { size: 256, fps: 10, quality: 0.36 },
+  { size: 192, fps: 8, quality: 0.22 }
 ];
+
+// Pilih jadwal kompresi awal sesuai durasi klip (maks 3 pass cepat) agar durasi penuh <= 6s muat <= 470 KB
+export function selectVideoCompressPasses(clipDur) {
+  const safeDur = Math.max(0.5, Math.min(8, Number(clipDur) || 3));
+  if (safeDur <= 2.5) {
+    return [
+      { size: 320, fps: 12, quality: 0.55 },
+      { size: 256, fps: 10, quality: 0.36 },
+      { size: 192, fps: 8, quality: 0.22 }
+    ];
+  }
+  if (safeDur <= 4.0) {
+    return [
+      { size: 272, fps: 10, quality: 0.42 },
+      { size: 224, fps: 9, quality: 0.26 },
+      { size: 192, fps: 8, quality: 0.18 }
+    ];
+  }
+  return [
+    { size: 240, fps: 8, quality: 0.32 },
+    { size: 208, fps: 8, quality: 0.22 },
+    { size: 192, fps: 7, quality: 0.17 }
+  ];
+}
 
 export function computePassFramePlan(clipDur, pass) {
   const safeDur = Math.max(0.5, Number(clipDur) || 3);
-  const fps = Math.max(8, Number(pass?.fps) || 10);
+  const fps = Math.max(6, Number(pass?.fps) || 8);
   const targetFrames = Math.max(2, Math.min(72, Math.round(safeDur * fps)));
   const durationMs = Math.max(60, Math.round(1000 / fps));
   const stepSec = 1 / fps;
@@ -608,7 +629,7 @@ async function canvasToWebpBytes(canvas, quality) {
   return new Uint8Array(buf);
 }
 
-async function seekVideoFast(videoEl, targetTime, timeoutMs = 2500) {
+async function seekVideoFast(videoEl, targetTime, timeoutMs = 1800) {
   if (Math.abs((videoEl.currentTime || 0) - targetTime) < 0.015) return;
   await new Promise((resolve) => {
     let done = false;
@@ -622,13 +643,10 @@ async function seekVideoFast(videoEl, targetTime, timeoutMs = 2500) {
     };
     videoEl.addEventListener('seeked', finish, { once: true });
     try {
-      if (typeof videoEl.fastSeek === 'function' && Math.abs(targetTime - (videoEl.currentTime || 0)) > 1.0) {
-        videoEl.fastSeek(targetTime);
-      } else {
-        videoEl.currentTime = targetTime;
-      }
-    } catch {
       videoEl.currentTime = targetTime;
+    } catch {
+      finish();
+      return;
     }
     timer = setTimeout(finish, timeoutMs);
   });
@@ -734,8 +752,8 @@ export async function buildWaWebpStickerBlob({
       : clipDur;
     const seekBase = Math.min(Math.max(0, videoTotalDur - 0.1), rawStart);
 
-    // Ekstrak master frame 1x di Pass 1 (352px, 12 fps, hingga 72 frame untuk 6 detik) lalu resample tanpa re-seek
-    const pass1 = VIDEO_COMPRESS_PASSES[0];
+    const compressSchedule = selectVideoCompressPasses(clipDur);
+    const pass1 = compressSchedule[0];
     const pass1Plan = computePassFramePlan(clipDur, pass1);
     const masterCount = pass1Plan.targetFrames;
 
@@ -765,9 +783,9 @@ export async function buildWaWebpStickerBlob({
     let workingSize = pass1.size;
     let finalMuxed = muxAnimatedWebp(workingFrames, packMeta, workingSize, { enforceAnimCap: false });
 
-    for (let pIdx = 1; pIdx < VIDEO_COMPRESS_PASSES.length; pIdx++) {
+    for (let pIdx = 1; pIdx < compressSchedule.length; pIdx++) {
       if (finalMuxed.byteLength <= MAX_ANIMATED_WEBP_BYTES) break;
-      const pass = VIDEO_COMPRESS_PASSES[pIdx];
+      const pass = compressSchedule[pIdx];
       const passPlan = computePassFramePlan(clipDur, pass);
 
       const sampled = [];
@@ -780,7 +798,7 @@ export async function buildWaWebpStickerBlob({
       workingFrames = await reencodeFramesToSize(sampled, pass.size, pass.quality, passPlan.durationMs);
       workingSize = pass.size;
       finalMuxed = muxAnimatedWebp(workingFrames, packMeta, workingSize, { enforceAnimCap: false });
-      onProgress?.(Math.min(96, 72 + pIdx * 4));
+      onProgress?.(Math.min(96, 72 + pIdx * 10));
     }
 
     if (finalMuxed.byteLength > MAX_ANIMATED_WEBP_BYTES) {

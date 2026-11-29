@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { Volume2, VolumeX, RotateCcw, CheckCheck } from 'lucide-react';
 import { renderStickerCanvasFrame } from './soundStickerComposer';
 import { createSnippetPlayer, parseDecimalSafe } from './audioTrimmerEngine';
@@ -11,11 +11,14 @@ function formatShortSec(sec = 0) {
 }
 
 /**
- * Simulasi Pratinjau Stiker Suara WA Terbaru (Objek Kotak 1:1 tanpa Bingkai Bubble,
- * Badge Speaker Mute/Unmute di Pojok Kiri Atas, Pill Timestamp Melayang di Bawah).
+ * Simulasi Pratinjau Stiker Suara WA Live:
+ * - Video auto-loop mulus di rentang [videoStartSec, videoEndSec] dalam kotak 1:1
+ * - Teks meme & framing (Crop Penuh / Pas) tampil real-time
+ * - Ketuk stiker / ikon speaker kiri atas untuk sinkronkan suara [startSec, endSec]
  */
 export default function WaSoundStickerPreview({
   sourceMedia,
+  videoPreviewUrl = '',
   isVideoSource,
   audioBuffer,
   waveformPeaks = [],
@@ -28,8 +31,10 @@ export default function WaSoundStickerPreview({
   renderOptions = {}
 }) {
   const canvasRef = useRef(null);
+  const previewVideoRef = useRef(null);
   const playerRef = useRef(null);
   const rafRef = useRef(0);
+  const motionRafRef = useRef(0);
   const isPlayingRef = useRef(false);
   const elapsedRef = useRef(0);
 
@@ -42,10 +47,20 @@ export default function WaSoundStickerPreview({
   const rawClip = Math.max(0, Number((safeEndSec - safeStartSec).toFixed(1)));
   const clipDuration = audioBuffer ? Math.max(0.2, rawClip || Math.min(15, fallbackEnd || 0.2)) : rawClip;
 
+  const vStart = Math.max(0, parseDecimalSafe(videoStartSec, 0));
+  const vidNaturalDur = Number.isFinite(sourceMedia?.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : 6;
+  const vEndRaw = parseDecimalSafe(videoEndSec, Math.min(vidNaturalDur, vStart + 3.5));
+  const vEnd = Math.max(vStart + 0.3, Math.min(vidNaturalDur, vEndRaw || vidNaturalDur));
+  const effectiveVideoUrl = useMemo(() => {
+    if (!isVideoSource) return '';
+    return videoPreviewUrl || sourceMedia?.currentSrc || sourceMedia?.src || '';
+  }, [isVideoSource, videoPreviewUrl, sourceMedia]);
+
   useEffect(() => {
     playerRef.current = createSnippetPlayer();
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (motionRafRef.current) cancelAnimationFrame(motionRafRef.current);
       playerRef.current?.stop();
     };
   }, []);
@@ -53,7 +68,7 @@ export default function WaSoundStickerPreview({
   const drawFrame = useCallback(
     (tInsideClip = elapsedRef.current) => {
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (!canvas || isVideoSource) return;
       const ctx = canvas.getContext('2d', { alpha: true });
 
       const pulseIdx = waveformPeaks.length > 0
@@ -68,14 +83,53 @@ export default function WaSoundStickerPreview({
         tInsideClip
       );
     },
-    [sourceMedia, renderOptions, waveformPeaks, clipDuration]
+    [sourceMedia, isVideoSource, renderOptions, waveformPeaks, clipDuration]
   );
 
   useEffect(() => {
-    if (!isPlayingRef.current) {
+    if (!isVideoSource && !isPlayingRef.current) {
       drawFrame(elapsedRef.current);
     }
-  }, [drawFrame, sourceMedia, renderOptions, startSec, endSec]);
+  }, [drawFrame, isVideoSource, sourceMedia, renderOptions, startSec, endSec]);
+
+  // Putar animasi efek gerak foto secara live meskipun suara belum diketuk
+  useEffect(() => {
+    if (isVideoSource || !sourceMedia || !renderOptions?.motionEffect || renderOptions.motionEffect === 'static') {
+      if (motionRafRef.current) {
+        cancelAnimationFrame(motionRafRef.current);
+        motionRafRef.current = 0;
+      }
+      return undefined;
+    }
+
+    const t0 = performance.now();
+    const animatePhoto = () => {
+      if (!isPlayingRef.current) {
+        drawFrame(((performance.now() - t0) / 1000) % Math.max(1, clipDuration || 3));
+      }
+      motionRafRef.current = requestAnimationFrame(animatePhoto);
+    };
+    motionRafRef.current = requestAnimationFrame(animatePhoto);
+    return () => {
+      if (motionRafRef.current) {
+        cancelAnimationFrame(motionRafRef.current);
+        motionRafRef.current = 0;
+      }
+    };
+  }, [isVideoSource, sourceMedia, renderOptions?.motionEffect, clipDuration, drawFrame]);
+
+  // Sinkronkan auto-loop video preview pada rentang [vStart, vEnd]
+  useEffect(() => {
+    const vid = previewVideoRef.current;
+    if (!isVideoSource || !effectiveVideoUrl || !vid) return;
+    vid.muted = true;
+    try {
+      if (vid.readyState >= 1) {
+        vid.currentTime = Math.min(vStart, Math.max(0, (vid.duration || vEnd) - 0.1));
+      }
+      vid.play().catch(() => {});
+    } catch {}
+  }, [isVideoSource, effectiveVideoUrl, vStart, vEnd]);
 
   const stopPreview = useCallback(() => {
     isPlayingRef.current = false;
@@ -85,17 +139,14 @@ export default function WaSoundStickerPreview({
       rafRef.current = 0;
     }
     playerRef.current?.stop();
-    if (isVideoSource && sourceMedia) {
-      try { sourceMedia.pause(); } catch {}
-    }
-  }, [isVideoSource, sourceMedia]);
+  }, []);
 
   useEffect(() => {
     stopPreview();
     elapsedRef.current = 0;
     setElapsedSec(0);
-    drawFrame(0);
-  }, [sourceMedia, audioBuffer, startSec, endSec, stopPreview, drawFrame]);
+    if (!isVideoSource) drawFrame(0);
+  }, [sourceMedia, audioBuffer, startSec, endSec, isVideoSource, stopPreview, drawFrame]);
 
   const startPlaybackCycle = useCallback(
     async (initialOffset = 0) => {
@@ -107,15 +158,13 @@ export default function WaSoundStickerPreview({
       isPlayingRef.current = true;
       setIsPlaying(true);
 
-      if (isVideoSource && sourceMedia) {
+      const vid = previewVideoRef.current;
+      if (isVideoSource && vid) {
         try {
-          const vidDur = Number.isFinite(sourceMedia.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : clipDuration;
-          const vBase = Math.max(0, Math.min(vidDur - 0.1, Number(videoStartSec) || 0));
-          const vSpan = Number(videoEndSec) > vBase ? Math.max(0.2, Number(videoEndSec) - vBase) : vidDur;
-          sourceMedia.muted = true;
-          sourceMedia.loop = true;
-          sourceMedia.currentTime = (vBase + (resumeOffset % vSpan)) % vidDur;
-          await sourceMedia.play();
+          const span = Math.max(0.2, vEnd - vStart);
+          vid.muted = true;
+          vid.currentTime = vStart + (resumeOffset % span);
+          await vid.play();
         } catch {}
       }
 
@@ -126,16 +175,15 @@ export default function WaSoundStickerPreview({
         if (t >= clipDuration) {
           elapsedRef.current = clipDuration;
           setElapsedSec(clipDuration);
-          drawFrame(clipDuration);
+          if (!isVideoSource) drawFrame(clipDuration);
           if (!audioBuffer) {
-            // Loop mulus jika hanya visual foto/video
             startPlaybackCycle(0);
           }
           return;
         }
         elapsedRef.current = t;
         setElapsedSec(t);
-        drawFrame(t);
+        if (!isVideoSource) drawFrame(t);
         rafRef.current = requestAnimationFrame(tick);
       };
       rafRef.current = requestAnimationFrame(tick);
@@ -149,13 +197,12 @@ export default function WaSoundStickerPreview({
           },
           onEnded: () => {
             if (!isPlayingRef.current) return;
-            // Loop mulus seperti perilaku stiker suara WA saat suara di-unmute
             startPlaybackCycle(0);
           }
         });
       }
     },
-    [sourceMedia, audioBuffer, clipDuration, isVideoSource, drawFrame, safeStartSec, safeEndSec, videoStartSec, videoEndSec, volume, fadeSmooth]
+    [sourceMedia, audioBuffer, clipDuration, isVideoSource, drawFrame, safeStartSec, safeEndSec, vStart, vEnd, volume, fadeSmooth]
   );
 
   const handleToggleSound = () => {
@@ -170,7 +217,7 @@ export default function WaSoundStickerPreview({
     stopPreview();
     elapsedRef.current = 0;
     setElapsedSec(0);
-    drawFrame(0);
+    if (!isVideoSource) drawFrame(0);
     setTimeout(() => {
       startPlaybackCycle(0);
     }, 30);
@@ -181,44 +228,71 @@ export default function WaSoundStickerPreview({
     if (isPlayingRef.current) stopPreview();
     elapsedRef.current = clamped;
     setElapsedSec(clamped);
-    if (isVideoSource && sourceMedia) {
-      const vidDur = Number.isFinite(sourceMedia.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : clipDuration;
-      try { sourceMedia.currentTime = clamped % vidDur; } catch {}
+    const vid = previewVideoRef.current;
+    if (isVideoSource && vid) {
+      const span = Math.max(0.2, vEnd - vStart);
+      try {
+        vid.currentTime = vStart + (clamped % span);
+      } catch {}
     }
-    drawFrame(clamped);
+    if (!isVideoSource) drawFrame(clamped);
   };
 
   const progressPct = Math.max(0, Math.min(100, (elapsedSec / Math.max(0.2, clipDuration)) * 100));
+  const stickerBgStyle = useMemo(() => {
+    if (renderOptions?.bgStyle === 'transparent') {
+      return {
+        backgroundImage:
+          'linear-gradient(45deg, #d4d4d8 25%, transparent 25%), linear-gradient(-45deg, #d4d4d8 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #d4d4d8 75%), linear-gradient(-45deg, transparent 75%, #d4d4d8 75%)',
+        backgroundSize: '16px 16px',
+        backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+        backgroundColor: '#f4f4f5'
+      };
+    }
+    if (renderOptions?.bgStyle === 'blur') {
+      return { backgroundColor: '#18181b' };
+    }
+    return { backgroundColor: renderOptions?.bgColor || '#111827' };
+  }, [renderOptions?.bgStyle, renderOptions?.bgColor]);
+
+  const memeText = String(renderOptions?.stickerText || '').trim().toUpperCase();
+  const memePosClass =
+    renderOptions?.textPosition === 'top'
+      ? 'top-2.5'
+      : renderOptions?.textPosition === 'middle'
+        ? 'top-1/2 -translate-y-1/2'
+        : 'bottom-2.5';
+  const memeFontPx = Math.max(12, Math.min(28, Math.round((Number(renderOptions?.textSize) || 46) * 0.42)));
 
   return (
     <div className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3 sm:p-4 space-y-3 min-w-0">
       <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-black">
         <div className="flex items-center gap-2 min-w-0">
           <span className="px-2 py-0.5 bg-emerald-400 border border-black font-black text-[10px] uppercase shrink-0">
-            Pratinjau
+            Simulasi Live WA
           </span>
           <h3 className="font-black text-xs sm:text-sm uppercase text-black truncate">
             Stiker Suara WA
           </h3>
         </div>
         <span className="text-[10px] font-mono font-bold px-2 py-0.5 bg-neutral-100 border border-black shrink-0">
-          1:1 &bull; 512px
+          {isVideoSource ? `${Math.max(0.5, vEnd - vStart).toFixed(1)}s Video` : '1:1 Foto'}
         </span>
       </div>
 
-      {/* Panggung Simulasi Chat WhatsApp Terbaru (Wallpaper Biru-Abu Lembut + Objek Stiker Kotak Tanpa Bubble) */}
+      {/* Panggung Simulasi Chat WhatsApp Terbaru */}
       <div
         className="border-2 border-black p-4 sm:p-5 flex flex-col items-end justify-center relative overflow-hidden min-h-[270px]"
         style={{
           background: 'linear-gradient(155deg, #6b889c 0%, #577387 52%, #4a6578 100%)'
         }}
       >
-        <div className="w-full flex items-center justify-between text-[10px] font-mono font-bold text-white/85 pb-3">
-          <span>Chat Diri Sendiri (You)</span>
-          <span>{isPlaying ? 'SUARA AKTIF' : 'KETUK STIKER UNTUK SUARA'}</span>
+        <div className="w-full flex items-center justify-between text-[10px] font-mono font-bold text-white/90 pb-3 gap-2">
+          <span className="truncate">Chat Diri Sendiri (You)</span>
+          <span className="shrink-0">{isPlaying ? 'SUARA AKTIF' : 'KETUK STIKER UNTUK SUARA'}</span>
         </div>
 
-        {/* OBJEK STIKER SUARA TUNGGAL: Kotak 1:1 TANPA bingkai bubble chat */}
+        {/* OBJEK STIKER SUARA TUNGGAL: Kotak 1:1 Live Looping Tanpa Bingkai Bubble */}
         <div className="flex flex-col items-end select-none">
           <div
             onClick={handleToggleSound}
@@ -230,16 +304,62 @@ export default function WaSoundStickerPreview({
                 handleToggleSound();
               }
             }}
-            className="relative w-52 h-52 sm:w-56 sm:h-56 rounded-lg overflow-hidden cursor-pointer group active:scale-[0.98] transition-transform"
+            style={stickerBgStyle}
+            className="relative w-52 h-52 sm:w-56 sm:h-56 aspect-square rounded-lg overflow-hidden cursor-pointer group active:scale-[0.98] transition-transform"
             title="Ketuk stiker atau ikon pojok kiri atas untuk nyalakan/matikan suara"
             aria-label={isPlaying ? 'Matikan suara stiker' : 'Putar suara stiker'}
           >
-            <canvas
-              ref={canvasRef}
-              width={512}
-              height={512}
-              className="w-full h-full block object-cover"
-            />
+            {isVideoSource && effectiveVideoUrl ? (
+              <>
+                <video
+                  ref={previewVideoRef}
+                  src={effectiveVideoUrl}
+                  muted
+                  playsInline
+                  webkit-playsinline="true"
+                  autoPlay
+                  preload="auto"
+                  onLoadedMetadata={(e) => {
+                    const vid = e.currentTarget;
+                    try {
+                      vid.currentTime = Math.min(vStart, Math.max(0, (vid.duration || vEnd) - 0.1));
+                      vid.play().catch(() => {});
+                    } catch {}
+                  }}
+                  onTimeUpdate={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.currentTime >= vEnd - 0.04 || vid.currentTime < vStart - 0.05) {
+                      try {
+                        vid.currentTime = vStart;
+                        if (vid.paused) vid.play().catch(() => {});
+                      } catch {}
+                    }
+                  }}
+                  className={`w-full h-full block ${
+                    renderOptions?.cropMode === 'contain' ? 'object-contain' : 'object-cover'
+                  }`}
+                />
+                {memeText && (
+                  <div
+                    className={`pointer-events-none absolute inset-x-2 text-center font-black uppercase leading-tight break-words text-white ${memePosClass}`}
+                    style={{
+                      fontSize: `${memeFontPx}px`,
+                      textShadow:
+                        '-2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000, 0 2px 4px rgba(0,0,0,0.85)'
+                    }}
+                  >
+                    {memeText}
+                  </div>
+                )}
+              </>
+            ) : (
+              <canvas
+                ref={canvasRef}
+                width={512}
+                height={512}
+                className="w-full h-full block object-cover"
+              />
+            )}
 
             {!sourceMedia && (
               <div className="absolute inset-0 flex items-center justify-center p-4 text-center text-xs font-bold text-neutral-800 bg-white/85">
@@ -251,8 +371,8 @@ export default function WaSoundStickerPreview({
             <span
               className={`absolute top-2.5 left-2.5 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-sm transition-all ${
                 isPlaying
-                  ? 'bg-emerald-600/85 text-white ring-2 ring-white/80 animate-pulse'
-                  : 'bg-black/55 text-white'
+                  ? 'bg-emerald-600/90 text-white ring-2 ring-white/85 animate-pulse'
+                  : 'bg-black/60 text-white group-hover:bg-black/75'
               }`}
             >
               {isPlaying ? (
@@ -262,7 +382,6 @@ export default function WaSoundStickerPreview({
               )}
             </span>
 
-            {/* Garis progres tipis halus saat suara menyala */}
             {isPlaying && (
               <div className="absolute bottom-0 inset-x-0 h-1 bg-black/30">
                 <div
