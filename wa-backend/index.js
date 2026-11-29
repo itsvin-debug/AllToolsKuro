@@ -19,26 +19,50 @@ const mediaProxyRoute = require('./src/routes/mediaProxyRoute');
 ensureAuthRootDir();
 cleanupOrphanedAuthDirs();
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://alltoolskuro.vercel.app',
+  'http://localhost:5173',
+  'http://localhost:4173'
+];
+const envAllowedOrigins = String(process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const allowedOriginsSet = new Set(envAllowedOrigins.length > 0 ? envAllowedOrigins : DEFAULT_ALLOWED_ORIGINS);
+
+const corsOriginValidator = (origin, callback) => {
+  if (!origin || allowedOriginsSet.has(origin)) {
+    return callback(null, true);
+  }
+  return callback(new Error('Origin tidak diizinkan oleh kebijakan CORS.'));
+};
+
 const app = express();
+app.disable('x-powered-by');
 const server = http.createServer(app);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
+});
 
 app.use(
   cors({
-    origin: (origin, callback) => {
-      callback(null, true);
-    },
+    origin: corsOriginValidator,
     credentials: true,
     exposedHeaders: ['Content-Length', 'Content-Disposition', 'Content-Type', 'X-File-Size']
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 app.use(mediaProxyRoute);
 
 // Endpoint status ringan untuk Render Free Tier & monitoring RAM
 app.get('/ping', (req, res) => {
   res.set({
-    'Cache-Control': 'no-store, no-cache, must-revalidate',
-    'Access-Control-Allow-Origin': '*'
+    'Cache-Control': 'no-store, no-cache, must-revalidate'
   });
 
   const rssMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
@@ -66,14 +90,22 @@ app.get('/', (req, res) => {
   });
 });
 
+app.use((err, req, res, _next) => {
+  const isCorsErr = Boolean(err?.message && err.message.includes('CORS'));
+  const status = err?.status || (isCorsErr ? 403 : 400);
+  res.status(status).json({
+    ok: false,
+    error: isCorsErr ? 'Origin tidak diizinkan.' : 'Permintaan tidak valid.'
+  });
+});
+
 const io = new Server(server, {
   cors: {
-    origin: (origin, callback) => {
-      callback(null, true);
-    },
-    methods: ['GET', 'POST']
+    origin: corsOriginValidator,
+    methods: ['GET', 'POST'],
+    credentials: true
   },
-  maxHttpBufferSize: 5e7,
+  maxHttpBufferSize: 2 * 1024 * 1024,
   pingTimeout: 60000,
   pingInterval: 25000
 });

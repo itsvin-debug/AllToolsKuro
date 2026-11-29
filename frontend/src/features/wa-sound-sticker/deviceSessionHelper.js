@@ -6,6 +6,7 @@ const DEVICE_AUTH_STORE = 'wa_device_auth';
 
 const STORAGE_SESSION_ID = 'wa_vault_session_id';
 const STORAGE_DEVICE_TOKEN = 'wa_vault_device_token';
+const STORAGE_DEVICE_SECRET = 'wa_vault_device_secret';
 const STORAGE_PAIRING_PHONE = 'wa_vault_pairing_phone';
 const LS_LINKED_PREFIX = 'kuro_wa_linked_';
 const LS_CREDS_PREFIX = 'kuro_wa_creds_';
@@ -46,19 +47,20 @@ function generateDeviceToken() {
 
 export function getOrCreateDeviceCredentials() {
   if (typeof window === 'undefined') {
-    return { sessionId: '', deviceToken: '' };
+    return { sessionId: '', deviceToken: '', deviceSecret: '' };
   }
   let sessionId = localStorage.getItem(STORAGE_SESSION_ID);
   if (!sessionId || !DEVICE_ID_REGEX.test(sessionId)) {
     sessionId = generateDeviceId();
     localStorage.setItem(STORAGE_SESSION_ID, sessionId);
   }
-  let deviceToken = localStorage.getItem(STORAGE_DEVICE_TOKEN);
-  if (!deviceToken || deviceToken.length < 32) {
-    deviceToken = generateDeviceToken();
-    localStorage.setItem(STORAGE_DEVICE_TOKEN, deviceToken);
+  let deviceSecret = localStorage.getItem(STORAGE_DEVICE_SECRET) || localStorage.getItem(STORAGE_DEVICE_TOKEN);
+  if (!deviceSecret || deviceSecret.length < 32) {
+    deviceSecret = generateDeviceToken();
   }
-  return { sessionId, deviceToken };
+  localStorage.setItem(STORAGE_DEVICE_SECRET, deviceSecret);
+  localStorage.setItem(STORAGE_DEVICE_TOKEN, deviceSecret);
+  return { sessionId, deviceToken: deviceSecret, deviceSecret };
 }
 
 export function getSavedPairingPhone() {

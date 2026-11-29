@@ -191,7 +191,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   const multiReplaceTargetIdRef = useRef(null);
 
   // ─── 4. KONEKSI WA TERISOLASI PER-PERANGKAT & KALIBRASI SKEMA ───
-  const [{ sessionId, deviceToken }] = useState(() => getOrCreateDeviceCredentials());
+  const [{ sessionId, deviceToken, deviceSecret }] = useState(() => getOrCreateDeviceCredentials());
   const backendUrl = useMemo(() => getWaBackendUrl(), []);
   const socketRef = useRef(null);
   const onShowToastRef = useRef(onShowToast);
@@ -264,7 +264,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
 
     const sock = io(backendUrl, {
       transports: ['websocket', 'polling'],
-      auth: { deviceId: sessionId, sessionId, deviceToken },
+      auth: { deviceId: sessionId, deviceSecret, sessionId, deviceToken },
       query: { deviceId: sessionId },
       reconnectionAttempts: 12,
       reconnectionDelay: 1500
@@ -277,6 +277,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       sock.emit('resume-session', {
         sessionId,
         deviceToken,
+        deviceSecret,
         authSnapshot: snapshot || undefined
       });
     };
@@ -1223,6 +1224,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
         socketRef.current.emit('send-self-sound-sticker', {
           sessionId,
           deviceToken,
+          deviceSecret,
           ...payload
         });
       });
@@ -1418,6 +1420,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       sock.emit('start-session', {
         sessionId,
         deviceToken,
+        deviceSecret,
         authMethod: 'pairing',
         pairingPhone: clean,
         forceNew: true
@@ -1429,6 +1432,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       sock.emit('start-session', {
         sessionId,
         deviceToken,
+        deviceSecret,
         authMethod: 'qr',
         forceNew: true
       });
@@ -1436,7 +1440,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   };
 
   const handleLogoutWa = () => {
-    socketRef.current?.emit('logout-session', { sessionId, deviceToken });
+    socketRef.current?.emit('logout-session', { sessionId, deviceToken, deviceSecret });
     clearDeviceAuthSnapshotLocal(sessionId);
     setHasSavedAuth(false);
     setConnectedPhone('');
@@ -1452,7 +1456,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     if (e2eeResetTimerRef.current) clearTimeout(e2eeResetTimerRef.current);
     setIsRefreshingE2ee(true);
     setE2eeDiagStatus(null);
-    socketRef.current.emit('reset-self-e2ee-keys', { sessionId, deviceToken });
+    socketRef.current.emit('reset-self-e2ee-keys', { sessionId, deviceToken, deviceSecret });
     e2eeResetTimerRef.current = setTimeout(() => setIsRefreshingE2ee(false), 12000);
   };
 
@@ -1462,7 +1466,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     setIsTestingE2ee(true);
     setE2eeDiagStatus(null);
     setDeliveryTraces([]);
-    socketRef.current.emit('test-self-e2ee', { sessionId, deviceToken });
+    socketRef.current.emit('test-self-e2ee', { sessionId, deviceToken, deviceSecret });
     e2eeTestTimerRef.current = setTimeout(() => setIsTestingE2ee(false), 10000);
   };
 
@@ -1474,7 +1478,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     setDeliveryTraces([]);
     try {
       const stickerWebpBase64 = await createPlainTestStickerWebpBase64(packName, packPublisher);
-      socketRef.current.emit('test-plain-sticker', { sessionId, deviceToken, stickerWebpBase64 });
+      socketRef.current.emit('test-plain-sticker', { sessionId, deviceToken, deviceSecret, stickerWebpBase64 });
       plainStickerTestTimerRef.current = setTimeout(() => setIsTestingPlainSticker(false), 12000);
     } catch (err) {
       setIsTestingPlainSticker(false);

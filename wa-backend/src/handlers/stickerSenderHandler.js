@@ -10,6 +10,8 @@ const {
   emitAuthSnapshotNow
 } = require('../services/deviceAuthService');
 const { getSessionDir, clearOwnSignalSessionFilesOnDisk } = require('../utils/authFiles');
+const { stickerRateLimiter } = require('../security/deviceAuth');
+const { maskPhone, maskDeviceId, sanitizeErrorMessage } = require('../utils/logSanitizer');
 const {
   BAILEYS_VERSION,
   getGlobalSoundStickerSpec,
@@ -1242,7 +1244,7 @@ async function processCalibrationUpsert(io, sessionId, session, { messages, type
       break;
     }
   } catch (err) {
-    console.warn(`[BlueprintInspector ${sessionId}] Error:`, err.message);
+    console.warn(`[BlueprintInspector ${maskDeviceId(sessionId)}] Error:`, sanitizeErrorMessage(err));
   } finally {
     syncCalibrationProtoObserver();
   }
@@ -1573,7 +1575,7 @@ async function inspectAndDumpSticker(io, sessionId, session, msg, opts = {}) {
 
     return blueprint;
   } catch (err) {
-    console.error('[STICKER-DUMP-ERR]', err);
+    console.error('[STICKER-DUMP-ERR]', sanitizeErrorMessage(err));
     if (sendReplyToSelf && activeSession && selfJid && selfJid.endsWith('@s.whatsapp.net')) {
       await sendOfficialSelfMessage(
         io,
@@ -2213,7 +2215,7 @@ async function sendNativeProto134AudioSticker({
 
     console.log('[AUDIO-STICKER-WIRE]', JSON.stringify({
       msgId,
-      targetJid: selfJid,
+      targetJid: maskPhone(selfJid),
       encodedLen: encodedBytes.length,
       hasTag134: Boolean(f134),
       hasTag26Audio: Boolean(f26Audio),
@@ -2832,10 +2834,10 @@ function registerStickerSenderHandler(io, socket) {
   });
 
   socket.on('send-self-sound-sticker', async (payload) => {
-    const { sessionId, deviceToken, queueId = null } = payload || {};
+    const { sessionId, deviceToken, deviceSecret, queueId = null } = payload || {};
 
     try {
-      const tokenHash = verifyDeviceOwner(socket, sessionId, deviceToken);
+      const tokenHash = verifyDeviceOwner(socket, sessionId, deviceSecret || deviceToken);
       if (!tokenHash) return;
       joinExclusiveDeviceRoom(socket, sessionId);
 
@@ -2851,6 +2853,15 @@ function registerStickerSenderHandler(io, socket) {
           ok: false,
           ...(queueId ? { queueId } : {}),
           error: 'Perangkat WhatsApp belum tertaut aktif. Tautkan WhatsApp Anda terlebih dahulu.'
+        });
+      }
+
+      const rateCheck = stickerRateLimiter.consume(`stk:${sessionId}`);
+      if (!rateCheck.allowed) {
+        return emitToDevice(io, sessionId, 'sound-sticker-result', {
+          ok: false,
+          ...(queueId ? { queueId } : {}),
+          error: 'Batas pengiriman maksimal 25 stiker per menit tercapai. Tunggu sebentar sebelum lanjut.'
         });
       }
 
@@ -2881,12 +2892,12 @@ function registerStickerSenderHandler(io, socket) {
       lastStickerSendAt.set(sessionId, Date.now());
       emitToDevice(io, sessionId, 'sound-sticker-result', result);
     } catch (err) {
-      console.error('Error send-self-sound-sticker:', err.message);
+      console.error('Error send-self-sound-sticker:', sanitizeErrorMessage(err));
       if (sessionId) {
         emitToDevice(io, sessionId, 'sound-sticker-result', {
           ok: false,
           ...(queueId ? { queueId } : {}),
-          error: err.message || 'Gagal mengirim stiker ke WhatsApp.'
+          error: sanitizeErrorMessage(err) || 'Gagal mengirim stiker ke WhatsApp.'
         });
       }
     }

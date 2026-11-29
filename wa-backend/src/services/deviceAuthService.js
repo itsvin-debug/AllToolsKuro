@@ -1,8 +1,6 @@
-const fs = require('fs');
-const crypto = require('crypto');
-const { isValidSessionId, hashDeviceToken, getDeviceRoom } = require('../utils/common');
-const { getSessionDir, getOwnerHashPath, isDirRegistered, packAuthSnapshot } = require('../utils/authFiles');
-const { sessions } = require('../state/sessionStore');
+const { isValidSessionId, getDeviceRoom } = require('../utils/common');
+const { getSessionDir, packAuthSnapshot } = require('../utils/authFiles');
+const { verifyDeviceAuth } = require('../security/deviceAuth');
 
 function getDeviceRoomSize(io, sessionId) {
   if (!io) return 0;
@@ -30,54 +28,12 @@ function joinExclusiveDeviceRoom(socket, sessionId) {
 }
 
 function verifyDeviceOwner(socket, sessionId, deviceToken) {
-  if (!isValidSessionId(sessionId)) {
-    socket.emit('session-error', { message: 'Akses ditolak: ID sesi perangkat tidak valid.' });
+  const res = verifyDeviceAuth(socket, sessionId, deviceToken);
+  if (!res.ok) {
+    socket?.emit?.('session-error', { message: res.error || 'Akses ditolak.' });
     return null;
   }
-  if (!deviceToken || typeof deviceToken !== 'string' || deviceToken.length < 16) {
-    socket.emit('session-error', { message: 'Akses ditolak: Token perangkat tidak valid atau hilang.' });
-    return null;
-  }
-
-  const incomingHash = hashDeviceToken(deviceToken);
-  const existingSession = sessions.get(sessionId);
-  const sessionDir = getSessionDir(sessionId);
-  let storedHash = existingSession?.tokenHash || '';
-
-  if (!storedHash) {
-    try {
-      const ownerPath = getOwnerHashPath(sessionDir);
-      if (fs.existsSync(ownerPath)) {
-        storedHash = fs.readFileSync(ownerPath, 'utf8').trim();
-      }
-    } catch (_) {}
-  }
-
-  // Jangan izinkan koneksi tanpa .owner.hash mengambil alih folder sesi terdaftar
-  if (!storedHash && isDirRegistered(sessionDir)) {
-    socket.emit('session-error', { message: 'Akses ditolak: Sesi ini terkunci ke pemilik perangkat asli.' });
-    return null;
-  }
-
-  if (storedHash) {
-    try {
-      const incomingBuf = Buffer.from(incomingHash, 'hex');
-      const storedBuf = Buffer.from(storedHash, 'hex');
-      if (incomingBuf.length !== storedBuf.length || !crypto.timingSafeEqual(incomingBuf, storedBuf)) {
-        socket.emit('session-error', { message: 'Akses ditolak: Sesi ini milik perangkat lain.' });
-        return null;
-      }
-    } catch {
-      socket.emit('session-error', { message: 'Akses ditolak: Sesi ini milik perangkat lain.' });
-      return null;
-    }
-  }
-
-  if (socket.data) {
-    socket.data.verifiedSessionId = sessionId;
-    socket.data.verifiedTokenHash = incomingHash;
-  }
-  return incomingHash;
+  return res.tokenHash;
 }
 
 function emitAuthSnapshotNow(io, sessionId, session) {

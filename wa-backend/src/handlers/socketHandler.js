@@ -9,6 +9,8 @@ const {
   verifyDeviceOwner,
   emitAuthSnapshotNow
 } = require('../services/deviceAuthService');
+const { verifyDeviceAuth, pairingRateLimiter, getClientIp } = require('../security/deviceAuth');
+const { maskDeviceId, sanitizeErrorMessage } = require('../utils/logSanitizer');
 const {
   resolveTargetIdentifiers,
   buildContactsSyncPayload,
@@ -26,11 +28,23 @@ const {
 
 function registerSocketHandlers(io) {
   io.on('connection', (socket) => {
+    const hsAuth = socket.handshake?.auth || {};
+    const hsQuery = socket.handshake?.query || {};
+    if (hsAuth.deviceId || hsAuth.sessionId || hsAuth.deviceSecret || hsAuth.deviceToken || hsQuery.deviceId) {
+      const authRes = verifyDeviceAuth(socket);
+      if (!authRes.ok) {
+        socket.emit('session-error', { message: 'Akses ditolak: Kredensial perangkat tidak valid.' });
+        socket.disconnect(true);
+        return;
+      }
+      joinExclusiveDeviceRoom(socket, authRes.sessionId);
+    }
+
     registerStickerSenderHandler(io, socket);
     socket.on('resume-session', async (payload) => {
       try {
-        const { sessionId, deviceToken, authSnapshot, targetNumber, monitorMode = 'all', swMode = 'auto', confirmedLids } = payload || {};
-        const tokenHash = verifyDeviceOwner(socket, sessionId, deviceToken);
+        const { sessionId, deviceToken, deviceSecret, authSnapshot, targetNumber, monitorMode = 'all', swMode = 'auto', confirmedLids } = payload || {};
+        const tokenHash = verifyDeviceOwner(socket, sessionId, deviceSecret || deviceToken);
         if (!tokenHash) return;
 
         joinExclusiveDeviceRoom(socket, sessionId);
@@ -152,7 +166,7 @@ function registerSocketHandlers(io) {
         }
 
         if (authSnapshot && unpackAuthSnapshot(sessionDir, authSnapshot, tokenHash)) {
-          console.log(`[WA-SNAPSHOT] Auth sesi ${sessionId} dipulihkan instan dari perangkat tanpa scan QR ulang!`);
+          console.log(`[WA-SNAPSHOT] Auth sesi ${maskDeviceId(sessionId)} dipulihkan instan dari perangkat tanpa scan QR ulang.`);
           socket.emit('vault-activity', {
             time: Date.now(),
             text: 'Memulihkan sesi tertaut dari perangkat tanpa scan QR ulang...'
@@ -164,7 +178,7 @@ function registerSocketHandlers(io) {
 
         socket.emit('session-status', { status: 'disconnected', reason: 'no_saved_auth' });
       } catch (err) {
-        console.error('Error resume-session:', err.message);
+        console.error('Error resume-session:', sanitizeErrorMessage(err));
         socket.emit('session-status', { status: 'disconnected' });
       }
     });
@@ -491,6 +505,16 @@ function registerSocketHandlers(io) {
             });
             return;
           }
+
+          const clientIp = getClientIp(socket);
+          const ipLimit = pairingRateLimiter.consume(`ip:${clientIp}`);
+          const devLimit = pairingRateLimiter.consume(`dev:${sessionId}`);
+          if (!ipLimit.allowed || !devLimit.allowed) {
+            socket.emit('session-error', {
+              message: 'Terlalu banyak permintaan kode pairing. Tunggu beberapa menit sebelum mencoba lagi.'
+            });
+            return;
+          }
         }
 
         // Bersihkan folder auth belum terdaftar agar setiap permintaan pairing/QR baru mulai dari key bersih 100%
@@ -528,8 +552,8 @@ function registerSocketHandlers(io) {
           socket.emit('target-synced', { targetNumber: session.targetNumber });
         }
       } catch (err) {
-        console.error('Error start-session:', err.message);
-        socket.emit('session-error', { message: 'Gagal menginisialisasi WhatsApp: ' + err.message });
+        console.error('Error start-session:', sanitizeErrorMessage(err));
+        socket.emit('session-error', { message: 'Gagal menginisialisasi WhatsApp.' });
       }
     });
 

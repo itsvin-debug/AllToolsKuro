@@ -15,6 +15,7 @@ const {
 
 const { MAX_ACTIVE_SESSIONS, pinoSilent, getWaVersion } = require('../config/constants');
 const { isValidSessionId, normalizePhone } = require('../utils/common');
+const { maskPhone, maskDeviceId, sanitizeErrorMessage } = require('../utils/logSanitizer');
 const {
   getSessionDir,
   writeOwnerHash,
@@ -417,7 +418,7 @@ async function startBaileys(
   const isStuckInitializing = session?.isInitializing && now - (session.initStartTime || 0) > 8000;
 
   if (session?.isInitializing && !isStuckInitializing && !forceNew) {
-    console.log(`[Session ${sessionId}] Inisialisasi sedang berjalan, abaikan permintaan socket ganda.`);
+    console.log(`[Session ${maskDeviceId(sessionId)}] Inisialisasi sedang berjalan, abaikan permintaan socket ganda.`);
     return session;
   }
 
@@ -442,7 +443,7 @@ async function startBaileys(
         }
       } catch (_) {}
       sessions.delete(oldestIdleId);
-      console.log(`[WA-GUARD] Sesi terlama ${oldestIdleId} dikeluarkan dari RAM untuk menjaga batas ${MAX_ACTIVE_SESSIONS} sesi.`);
+      console.log(`[WA-GUARD] Sesi terlama ${maskDeviceId(oldestIdleId)} dikeluarkan dari RAM untuk menjaga batas ${MAX_ACTIVE_SESSIONS} sesi.`);
     }
   }
 
@@ -689,8 +690,8 @@ async function startBaileys(
         const cachedProto = getSentMessage(session, msgId);
         if (rType === 'retry') {
           const fromStr = String(attrs.participant || attrs.from || '');
-          const detail = `HP minta retry #${retryCount} (from=${fromStr.split('@')[0] || '-'}, cache=${cachedProto ? 'ADA' : 'KOSONG'})`;
-          console.warn(`[E2EE-RETRY ${sessionId}] id=${msgId} ${detail} recipient=${attrs.recipient || '-'}`);
+          const detail = `HP minta retry #${retryCount} (from=${maskPhone(fromStr)}, cache=${cachedProto ? 'ADA' : 'KOSONG'})`;
+          console.warn(`[E2EE-RETRY ${maskDeviceId(sessionId)}] id=${msgId} ${detail} recipient=${maskPhone(attrs.recipient)}`);
           pushDeliveryTrace(io, sessionId, session, {
             messageId: msgId,
             phase: 'retry_received',
@@ -765,7 +766,7 @@ async function startBaileys(
                 messageId: msgId,
                 useUserDevicesCache: false
               }).catch((err) => {
-                console.warn(`[E2EE-RETRY ${sessionId}] Gagal retry tunggal id=${msgId}:`, err.message);
+                console.warn(`[E2EE-RETRY ${maskDeviceId(sessionId)}] Gagal retry tunggal id=${msgId}:`, sanitizeErrorMessage(err));
               });
             }
             return;
@@ -794,7 +795,7 @@ async function startBaileys(
           scheduleAuthSnapshotSync(io, sessionId, session, 300);
         }
       } catch (err) {
-        console.warn(`[Session ${sessionId}] Error creds.update:`, err.message);
+        console.warn(`[Session ${maskDeviceId(sessionId)}] Error creds.update:`, sanitizeErrorMessage(err));
       }
     });
 
@@ -915,10 +916,10 @@ async function startBaileys(
               session.lastActive = Date.now();
               emitToDevice(io, sessionId, 'pairing-code', { code });
               emitToDevice(io, sessionId, 'session-status', { status: 'pairing_ready', code });
-              console.log(`[WA-VAULT][PAIRING-CODE] Sesi ${sessionId} kode diterbitkan untuk ${session.pairingPhone}`);
+              console.log(`[WA-VAULT][PAIRING-CODE] Sesi ${maskDeviceId(sessionId)} kode diterbitkan untuk ${maskPhone(session.pairingPhone)}`);
             }
           } catch (err) {
-            console.error(`[WA-VAULT][PAIRING-CODE-ERR] Sesi ${sessionId}:`, err.message);
+            console.error(`[WA-VAULT][PAIRING-CODE-ERR] Sesi ${maskDeviceId(sessionId)}:`, sanitizeErrorMessage(err));
             session.pairingCodeRequested = false;
             session.pairingCode = null;
             session.isInitializing = false;
@@ -939,7 +940,7 @@ async function startBaileys(
         session.status = 'qr_ready';
         session.isInitializing = false;
         session.lastActive = Date.now();
-        console.log('[WA-VAULT] QR Code diterbitkan untuk sesi:', sessionId);
+        console.log('[WA-VAULT] QR Code diterbitkan untuk sesi:', maskDeviceId(sessionId));
 
         try {
           const qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 260, errorCorrectionLevel: 'M' });
@@ -979,7 +980,11 @@ async function startBaileys(
         const phone = sock.user?.id ? sock.user.id.split('@')[0].split(':')[0] : '';
         const accountJid = phone ? `${phone}@s.whatsapp.net` : (sock.user?.id || '');
         const accountLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
-        console.log(`[Session ${sessionId}] WA Connected:`, { id: sock.user?.id || null, lid: sock.user?.lid || null, selfJid: accountJid });
+        console.log(`[Session ${maskDeviceId(sessionId)}] WA Connected:`, {
+          id: maskPhone(sock.user?.id),
+          lid: maskPhone(sock.user?.lid),
+          selfJid: maskPhone(accountJid)
+        });
         if (session.accountJid && accountJid && session.accountJid !== accountJid) {
           session.savedContacts?.clear();
           session.contactNames?.clear();
@@ -1008,9 +1013,9 @@ async function startBaileys(
               isError: false,
               detail: `Sesi pulih dari snapshot — ratchet self-chat (${ownPhone || '-'}/${ownLidUser || '-'}) dipertahankan`
             });
-            console.log(`[WA-COLD-RESTORE ${sessionId}] Sesi & ratchet Signal (${ownPhone || '-'}, ${ownLidUser || '-'}) dipulihkan utuh dari snapshot`);
+            console.log(`[WA-COLD-RESTORE ${maskDeviceId(sessionId)}] Sesi & ratchet Signal (${maskPhone(ownPhone)}, ${maskPhone(ownLidUser)}) dipulihkan utuh dari snapshot`);
           } catch (coldErr) {
-            console.warn(`[WA-COLD-RESTORE ${sessionId}] Gagal mencatat restore sesi:`, coldErr.message);
+            console.warn(`[WA-COLD-RESTORE ${maskDeviceId(sessionId)}] Gagal mencatat restore sesi:`, sanitizeErrorMessage(coldErr));
           }
         }
 
@@ -1185,9 +1190,9 @@ async function startBaileys(
                   isError: false,
                   detail: `Auto-heal Bad MAC: ${clearedFiles.length} file sesi self-chat dibersihkan & snapshot disinkronkan`
                 });
-                console.warn(`[WA-E2EE-SELF-HEAL ${sessionId}] Deteksi >=2 Bad MAC (stub=2) beruntun -> hapus ${clearedFiles.length} sesi self-chat & sinkron snapshot`);
+                console.warn(`[WA-E2EE-SELF-HEAL ${maskDeviceId(sessionId)}] Deteksi >=2 Bad MAC (stub=2) beruntun -> hapus ${clearedFiles.length} sesi self-chat & sinkron snapshot`);
               } catch (healErr) {
-                console.warn(`[WA-E2EE-SELF-HEAL ${sessionId}] Gagal cleanup Bad MAC:`, healErr.message);
+                console.warn(`[WA-E2EE-SELF-HEAL ${maskDeviceId(sessionId)}] Gagal cleanup Bad MAC:`, sanitizeErrorMessage(healErr));
               }
             }
           } else if (msg.message && !msg.messageStubType) {

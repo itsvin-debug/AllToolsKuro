@@ -347,6 +347,9 @@ export default defineConfig({
     apiServicesDevMiddleware()
   ],
   clearScreen: false,
+  build: {
+    sourcemap: false
+  },
   resolve: {
     preserveSymlinks: true,
   },
