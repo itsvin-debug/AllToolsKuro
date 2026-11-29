@@ -37,6 +37,7 @@ export default function StickerQueueList({
   isBatchSending = false,
   batchProgress = null,
   waConnected = false,
+  onNotify,
   onPreviewItem,
   onUpdateItem,
   onRetryItem,
@@ -46,6 +47,7 @@ export default function StickerQueueList({
 }) {
   const [editingId, setEditingId] = useState(null);
   const [playingItemId, setPlayingItemId] = useState(null);
+  const [clampWarnById, setClampWarnById] = useState({});
   const playerRef = useRef(null);
 
   useEffect(() => {
@@ -257,12 +259,21 @@ export default function StickerQueueList({
                           max={Math.max(0, (Number(item.totalDuration) || 8) - 0.5).toFixed(1)}
                           value={Number(item.startSec ?? 0)}
                           onChange={(e) => {
-                            const maxD = Math.max(0.5, Number(item.totalDuration) || 8);
-                            const maxRange = item.visualKind === 'video' || item.sourceKind === 'multi-video' ? 6 : 8;
+                            const maxD = Math.max(0.5, Number(item.totalDuration) || 6);
+                            const maxRange = 6;
                             const nextStart = Math.max(0, Math.min(maxD - 0.5, Number(e.target.value) || 0));
                             let nextEnd = Number(item.endSec ?? Math.min(maxD, nextStart + 3.5));
                             if (nextEnd - nextStart < 0.5) nextEnd = Math.min(maxD, nextStart + 0.5);
-                            if (nextEnd - nextStart > maxRange) nextEnd = Math.min(maxD, nextStart + maxRange);
+                            let wasClamped = false;
+                            if (nextEnd - nextStart > maxRange) {
+                              nextEnd = Math.min(maxD, nextStart + maxRange);
+                              wasClamped = true;
+                            }
+                            const warnMsg = wasClamped
+                              ? 'Durasi maksimal stiker adalah 6 detik. Nilai otomatis disesuaikan ke 6 detik.'
+                              : '';
+                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
+                            if (wasClamped) onNotify?.(warnMsg, 'error');
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
@@ -286,15 +297,26 @@ export default function StickerQueueList({
                           type="number"
                           step="0.5"
                           min="0.5"
-                          max={Math.max(1, Number(item.totalDuration) || 8).toFixed(1)}
+                          max={Math.max(1, Number(item.totalDuration) || 6).toFixed(1)}
                           value={Number(item.endSec ?? 3.5)}
                           onChange={(e) => {
-                            const maxD = Math.max(0.5, Number(item.totalDuration) || 8);
-                            const maxRange = item.visualKind === 'video' || item.sourceKind === 'multi-video' ? 6 : 8;
-                            const nextEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || 3.5));
-                            let nextStart = Number(item.startSec ?? 0);
+                            const maxD = Math.max(0.5, Number(item.totalDuration) || 6);
+                            const maxRange = 6;
+                            const curStart = Number(item.startSec ?? 0);
+                            const rawEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || 3.5));
+                            let nextStart = curStart;
+                            let nextEnd = rawEnd;
                             if (nextEnd - nextStart < 0.5) nextStart = Math.max(0, nextEnd - 0.5);
-                            if (nextEnd - nextStart > maxRange) nextStart = Math.max(0, nextEnd - maxRange);
+                            let wasClamped = false;
+                            if (nextEnd - nextStart > maxRange) {
+                              nextEnd = Math.min(maxD, nextStart + maxRange);
+                              wasClamped = true;
+                            }
+                            const warnMsg = wasClamped
+                              ? 'Durasi maksimal stiker adalah 6 detik. Nilai otomatis disesuaikan ke 6 detik.'
+                              : '';
+                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
+                            if (wasClamped) onNotify?.(warnMsg, 'error');
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
@@ -311,6 +333,12 @@ export default function StickerQueueList({
                         />
                       </div>
                     </div>
+                    {clampWarnById[item.id] && (
+                      <div className="p-1.5 bg-amber-50 border border-amber-600 text-[10px] font-bold text-amber-950 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span>{clampWarnById[item.id]}</span>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end min-w-0">
                       <div className="sm:col-span-2 min-w-0">

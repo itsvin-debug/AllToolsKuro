@@ -66,13 +66,14 @@ import {
 
 const MAX_VISUAL_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_FILE_BYTES = 15 * 1024 * 1024;
-const RECOMMENDED_FULL_SEC = 8;
-const MAX_CLIP_DURATION_SEC = 8;
+const RECOMMENDED_FULL_SEC = 6;
+const MAX_CLIP_DURATION_SEC = 6;
 const DEFAULT_VIDEO_CLIP_SEC = 3.5;
 const MAX_VIDEO_CLIP_SEC = 6;
 const MAX_MULTI_VIDEO_SELECT = 10;
 const MAX_QUEUE_ITEMS = 15;
 const BATCH_DELAY_MS = 1300;
+const MAX_DURATION_CLAMP_MSG = 'Durasi maksimal stiker adalah 6 detik. Nilai otomatis disesuaikan ke 6 detik.';
 
 function formatTimeSec(sec = 0) {
   const safe = Math.max(0, parseDecimalSafe(sec, 0));
@@ -138,6 +139,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   const [visualRejectError, setVisualRejectError] = useState('');
   const [audioRejectError, setAudioRejectError] = useState('');
   const [multiRejectError, setMultiRejectError] = useState('');
+  const [durationClampWarn, setDurationClampWarn] = useState('');
 
   const [cropMode, setCropMode] = useState('cover'); // 'cover' | 'contain'
   const [bgStyle, setBgStyle] = useState('solid'); // 'solid' | 'blur' | 'transparent'
@@ -552,32 +554,58 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     }
   };
 
+  const syncModeAVideoAudioIfLocked = (vS, vE) => {
+    if (!audioBuffer || !audioFileMeta?.name?.startsWith('[Suara Video]')) return;
+    const aTotal = audioBuffer.duration;
+    const aS = Number(Math.max(0, Math.min(Math.max(0, aTotal - 0.2), vS)).toFixed(1));
+    const aE = Number(Math.max(aS + 0.2, Math.min(aTotal, vE)).toFixed(1));
+    setTrimMode('cut');
+    setStartSec(aS);
+    setEndSec(aE);
+  };
+
   const updateSafeVideoStart = (nextStart) => {
     const total = Number(visualFileMeta?.duration) || MAX_VIDEO_CLIP_SEC;
     const parsed = parseDecimalSafe(nextStart, 0);
     const s = Number(Math.max(0, Math.min(Math.max(0, total - 0.5), parsed)).toFixed(1));
     let e = parseDecimalSafe(videoEndSec, Math.min(total, s + DEFAULT_VIDEO_CLIP_SEC));
     if (e - s < 0.5) e = Number(Math.min(total, s + 0.5).toFixed(1));
-    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(total, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+    let clamped = false;
+    if (e - s > MAX_VIDEO_CLIP_SEC) {
+      e = Number(Math.min(total, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+      clamped = true;
+    }
+    setDurationClampWarn(clamped ? MAX_DURATION_CLAMP_MSG : '');
+    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
     setVideoStartSec(s);
     setVideoEndSec(e);
+    syncModeAVideoAudioIfLocked(s, e);
   };
 
   const updateSafeVideoEnd = (nextEnd) => {
     const total = Number(visualFileMeta?.duration) || MAX_VIDEO_CLIP_SEC;
-    const parsed = parseDecimalSafe(nextEnd, total);
-    const e = Number(Math.max(0.5, Math.min(total, parsed)).toFixed(1));
-    let s = parseDecimalSafe(videoStartSec, 0);
-    if (e - s < 0.5) s = Number(Math.max(0, e - 0.5).toFixed(1));
-    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
-    setVideoStartSec(s);
+    const s = parseDecimalSafe(videoStartSec, 0);
+    const parsed = parseDecimalSafe(nextEnd, Math.min(total, s + DEFAULT_VIDEO_CLIP_SEC));
+    let e = Number(Math.max(0.5, Math.min(total, parsed)).toFixed(1));
+    let nextStart = s;
+    if (e - nextStart < 0.5) nextStart = Number(Math.max(0, e - 0.5).toFixed(1));
+    let clamped = false;
+    if (e - nextStart > MAX_VIDEO_CLIP_SEC) {
+      e = Number(Math.min(total, nextStart + MAX_VIDEO_CLIP_SEC).toFixed(1));
+      clamped = true;
+    }
+    setDurationClampWarn(clamped ? MAX_DURATION_CLAMP_MSG : '');
+    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
+    setVideoStartSec(nextStart);
     setVideoEndSec(e);
+    syncModeAVideoAudioIfLocked(nextStart, e);
   };
 
   // ─── HANDLE UNGGAH / EKSTRAK AUDIO (MODE A) ───
   const loadAudioSource = async (file, labelPrefix = '', { allowVideoSource = false } = {}) => {
     if (!file) return;
     setAudioRejectError('');
+    setDurationClampWarn('');
     if (file.size > MAX_AUDIO_FILE_BYTES && !allowVideoSource) {
       const msg = 'Ukuran file audio melebihi batas maksimal 15 MB.';
       setAudioRejectError(msg);
@@ -603,15 +631,26 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       const peaks = extractWaveformPeaks(decoded, 96);
       const capSec = limitFull15s ? RECOMMENDED_FULL_SEC : MAX_CLIP_DURATION_SEC;
       const safeFullEnd = Number(Math.min(decoded.duration, capSec).toFixed(1));
-      const initialCutEnd = decoded.duration <= 6 ? safeFullEnd : Number(Math.min(5.0, safeFullEnd).toFixed(1));
+
+      let initStart = 0;
+      let initEnd = safeFullEnd;
+      let nextMode = decoded.duration <= capSec ? 'full' : 'cut';
+
+      if (allowVideoSource && isVideoSource && videoEndSec > videoStartSec) {
+        initStart = Number(Math.max(0, Math.min(Math.max(0, decoded.duration - 0.2), videoStartSec)).toFixed(1));
+        initEnd = Number(Math.max(initStart + 0.2, Math.min(decoded.duration, videoEndSec, initStart + MAX_CLIP_DURATION_SEC)).toFixed(1));
+        nextMode = 'cut';
+      } else if (decoded.duration > capSec) {
+        initEnd = Number(Math.min(5.0, safeFullEnd).toFixed(1));
+      }
 
       setAudioBuffer(decoded);
       setAudioFileObj(file);
       setWaveformPeaks(peaks);
       setAudioFileMeta({ name: `${labelPrefix}${file.name}`, duration: decoded.duration });
-      setTrimMode(decoded.duration <= capSec ? 'full' : 'cut');
-      setStartSec(0);
-      setEndSec(decoded.duration <= capSec ? safeFullEnd : initialCutEnd);
+      setTrimMode(nextMode);
+      setStartSec(initStart);
+      setEndSec(initEnd);
       onShowToast?.(`Sound dimuat (${decoded.duration.toFixed(1)} detik).`, 'success');
     } catch (err) {
       onShowToast?.(err.message || 'Gagal memproses file sound.', 'error');
@@ -644,7 +683,13 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     const currentEnd = parseDecimalSafe(endSec, Math.min(total, s + 0.5));
     let e = currentEnd;
     if (e - s < 0.2) e = Number(Math.min(total, s + 0.5).toFixed(1));
-    if (e - s > MAX_CLIP_DURATION_SEC) e = Number((s + MAX_CLIP_DURATION_SEC).toFixed(1));
+    let clamped = false;
+    if (e - s > MAX_CLIP_DURATION_SEC) {
+      e = Number(Math.min(total, s + MAX_CLIP_DURATION_SEC).toFixed(1));
+      clamped = true;
+    }
+    setDurationClampWarn(clamped ? MAX_DURATION_CLAMP_MSG : '');
+    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
     setTrimMode('cut');
     setStartSec(s);
     setEndSec(e);
@@ -656,10 +701,15 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     const parsedEnd = parseDecimalSafe(nextEnd, total);
     let e = Math.max(0.2, Math.min(total, parsedEnd));
     e = Number(e.toFixed(1));
-    const currentStart = parseDecimalSafe(startSec, 0);
-    let s = currentStart;
+    let s = parseDecimalSafe(startSec, 0);
     if (e - s < 0.2) s = Number(Math.max(0, e - 0.5).toFixed(1));
-    if (e - s > MAX_CLIP_DURATION_SEC) s = Number(Math.max(0, e - MAX_CLIP_DURATION_SEC).toFixed(1));
+    let clamped = false;
+    if (e - s > MAX_CLIP_DURATION_SEC) {
+      e = Number(Math.min(total, s + MAX_CLIP_DURATION_SEC).toFixed(1));
+      clamped = true;
+    }
+    setDurationClampWarn(clamped ? MAX_DURATION_CLAMP_MSG : '');
+    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
     setTrimMode('cut');
     setStartSec(s);
     setEndSec(e);
@@ -986,6 +1036,8 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
           videoEndSec: vClipEnd,
           startSec: 0,
           endSec: aClipEnd,
+          audioRangeOverridden: false,
+          durationClampWarn: '',
           volume: 1.0,
           fadeSmooth: true,
           cropMode,
@@ -1031,9 +1083,19 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
         const vStart = Math.max(0, Math.min(Math.max(0, vTotal - 0.5), Number(it.videoStartSec) || 0));
         const nextVEnd = Number(Math.max(0.5, Math.min(vTotal, vStart + capSec)).toFixed(1));
         const aTotal = Math.max(0.2, Number(it.totalDuration) || vTotal);
-        const aStart = Math.max(0, Math.min(Math.max(0, aTotal - 0.2), Number(it.startSec) || 0));
-        const nextAEnd = Number(Math.max(0.2, Math.min(aTotal, aStart + capSec)).toFixed(1));
-        return { ...it, videoEndSec: nextVEnd, endSec: nextAEnd };
+        const aStart = it.audioRangeOverridden
+          ? Math.max(0, Math.min(Math.max(0, aTotal - 0.2), Number(it.startSec) || 0))
+          : Math.min(Math.max(0, aTotal - 0.2), vStart);
+        const nextAEnd = it.audioRangeOverridden
+          ? Number(Math.max(aStart + 0.2, Math.min(aTotal, Number(it.endSec) || aStart + capSec, aStart + MAX_VIDEO_CLIP_SEC)).toFixed(1))
+          : Number(Math.max(aStart + 0.2, Math.min(aTotal, nextVEnd)).toFixed(1));
+        return {
+          ...it,
+          videoEndSec: nextVEnd,
+          startSec: aStart,
+          endSec: nextAEnd,
+          durationClampWarn: ''
+        };
       })
     );
   };
@@ -1107,7 +1169,9 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                 audioStatus: 'ready',
                 totalDuration: decoded.duration,
                 startSec: 0,
-                endSec: nextEnd
+                endSec: nextEnd,
+                audioRangeOverridden: true,
+                durationClampWarn: ''
               }
             : it
         )
@@ -1798,6 +1862,12 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                         );
                       })}
                     </div>
+                    {durationClampWarn && (
+                      <div className="p-2 bg-amber-100 border border-amber-700 text-[10px] font-bold text-amber-950 flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                        <span>{durationClampWarn}</span>
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
                       <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
                         <div className="flex items-center justify-between font-black text-[11px] gap-1 min-w-0">
@@ -2067,7 +2137,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                       trimMode === 'full' ? 'bg-black text-cyan-300' : 'hover:bg-neutral-100'
                     }`}
                   >
-                    Full (Maks 8s)
+                    Full (Maks 6s)
                   </button>
                   <button
                     type="button"
@@ -2084,7 +2154,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                   <div className="p-2.5 bg-amber-50 border border-black text-[11px] font-semibold flex items-center justify-between gap-2 flex-wrap">
                     <span className="flex items-center gap-1.5">
                       <Info className="w-4 h-4 text-amber-700 shrink-0" />
-                      Durasi &gt; 8s. Batasi 8s agar ukuran aman?
+                      Durasi &gt; 6s. Batasi 6s agar ukuran aman?
                     </span>
                     <label className="flex items-center gap-1.5 font-black cursor-pointer shrink-0">
                       <input
@@ -2097,8 +2167,15 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                         }}
                         className="w-4 h-4 accent-black"
                       />
-                      <span>Batasi 8s</span>
+                      <span>Batasi 6s</span>
                     </label>
+                  </div>
+                )}
+
+                {durationClampWarn && (
+                  <div className="p-2 bg-amber-50 border-2 border-amber-600 text-[11px] font-bold text-amber-950 flex items-center gap-1.5">
+                    <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>{durationClampWarn}</span>
                   </div>
                 )}
 
@@ -2635,6 +2712,12 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                             )}
 
                             {/* Kontrol Atur Durasi Video, Durasi Audio, Framing & Teks */}
+                            {draft.durationClampWarn && (
+                              <div className="p-2 bg-amber-50 border-2 border-amber-600 text-[10px] font-bold text-amber-950 flex items-center gap-1.5">
+                                <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                <span>{draft.durationClampWarn}</span>
+                              </div>
+                            )}
                             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px] min-w-0 w-full">
                               <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
                                 <span className="font-black text-[10px] uppercase block text-neutral-700 truncate">Mulai Video (s)</span>
@@ -2645,8 +2728,25 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                                     const s = Number(Math.max(0, Math.min(Math.max(0, vMax - 0.5), parseDecimalSafe(val, 0))).toFixed(1));
                                     let e = Number(draft.videoEndSec ?? Math.min(vMax, s + DEFAULT_VIDEO_CLIP_SEC));
                                     if (e - s < 0.5) e = Number(Math.min(vMax, s + 0.5).toFixed(1));
-                                    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(vMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
-                                    handleUpdateDraftItem(draft.id, { videoStartSec: s, videoEndSec: e });
+                                    let clamped = false;
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) {
+                                      e = Number(Math.min(vMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+                                      clamped = true;
+                                    }
+                                    const warnMsg = clamped ? MAX_DURATION_CLAMP_MSG : '';
+                                    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
+                                    const patch = {
+                                      videoStartSec: s,
+                                      videoEndSec: e,
+                                      durationClampWarn: warnMsg
+                                    };
+                                    if (!draft.audioRangeOverridden) {
+                                      const syncS = Number(Math.max(0, Math.min(Math.max(0, aMax - 0.2), s)).toFixed(1));
+                                      const syncE = Number(Math.max(syncS + 0.2, Math.min(aMax, e)).toFixed(1));
+                                      patch.startSec = syncS;
+                                      patch.endSec = syncE;
+                                    }
+                                    handleUpdateDraftItem(draft.id, patch);
                                   }}
                                 />
                               </div>
@@ -2657,11 +2757,28 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                                   ariaLabel={`Selesai video ${draft.title}`}
                                   value={draft.videoEndSec ?? Math.min(vMax, DEFAULT_VIDEO_CLIP_SEC)}
                                   onCommit={(val) => {
-                                    const e = Number(Math.max(0.5, Math.min(vMax, parseDecimalSafe(val, vMax))).toFixed(1));
                                     let s = Number(draft.videoStartSec ?? 0);
+                                    let e = Number(Math.max(0.5, Math.min(vMax, parseDecimalSafe(val, vMax))).toFixed(1));
                                     if (e - s < 0.5) s = Number(Math.max(0, e - 0.5).toFixed(1));
-                                    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
-                                    handleUpdateDraftItem(draft.id, { videoStartSec: s, videoEndSec: e });
+                                    let clamped = false;
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) {
+                                      e = Number(Math.min(vMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+                                      clamped = true;
+                                    }
+                                    const warnMsg = clamped ? MAX_DURATION_CLAMP_MSG : '';
+                                    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
+                                    const patch = {
+                                      videoStartSec: s,
+                                      videoEndSec: e,
+                                      durationClampWarn: warnMsg
+                                    };
+                                    if (!draft.audioRangeOverridden) {
+                                      const syncS = Number(Math.max(0, Math.min(Math.max(0, aMax - 0.2), s)).toFixed(1));
+                                      const syncE = Number(Math.max(syncS + 0.2, Math.min(aMax, e)).toFixed(1));
+                                      patch.startSec = syncS;
+                                      patch.endSec = syncE;
+                                    }
+                                    handleUpdateDraftItem(draft.id, patch);
                                   }}
                                 />
                               </div>
@@ -2675,8 +2792,19 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                                     const s = Number(Math.max(0, Math.min(Math.max(0, aMax - 0.2), parseDecimalSafe(val, 0))).toFixed(1));
                                     let e = Number(draft.endSec ?? Math.min(aMax, s + DEFAULT_VIDEO_CLIP_SEC));
                                     if (e - s < 0.2) e = Number(Math.min(aMax, s + 0.5).toFixed(1));
-                                    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(aMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
-                                    handleUpdateDraftItem(draft.id, { startSec: s, endSec: e });
+                                    let clamped = false;
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) {
+                                      e = Number(Math.min(aMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+                                      clamped = true;
+                                    }
+                                    const warnMsg = clamped ? MAX_DURATION_CLAMP_MSG : '';
+                                    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
+                                    handleUpdateDraftItem(draft.id, {
+                                      startSec: s,
+                                      endSec: e,
+                                      audioRangeOverridden: true,
+                                      durationClampWarn: warnMsg
+                                    });
                                   }}
                                 />
                               </div>
@@ -2687,11 +2815,22 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                                   ariaLabel={`Selesai audio ${draft.title}`}
                                   value={draft.endSec ?? Math.min(aMax, DEFAULT_VIDEO_CLIP_SEC)}
                                   onCommit={(val) => {
-                                    const e = Number(Math.max(0.2, Math.min(aMax, parseDecimalSafe(val, aMax))).toFixed(1));
                                     let s = Number(draft.startSec ?? 0);
+                                    let e = Number(Math.max(0.2, Math.min(aMax, parseDecimalSafe(val, aMax))).toFixed(1));
                                     if (e - s < 0.2) s = Number(Math.max(0, e - 0.5).toFixed(1));
-                                    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
-                                    handleUpdateDraftItem(draft.id, { startSec: s, endSec: e });
+                                    let clamped = false;
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) {
+                                      e = Number(Math.min(aMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
+                                      clamped = true;
+                                    }
+                                    const warnMsg = clamped ? MAX_DURATION_CLAMP_MSG : '';
+                                    if (clamped) onShowToast?.(MAX_DURATION_CLAMP_MSG, 'error');
+                                    handleUpdateDraftItem(draft.id, {
+                                      startSec: s,
+                                      endSec: e,
+                                      audioRangeOverridden: true,
+                                      durationClampWarn: warnMsg
+                                    });
                                   }}
                                 />
                               </div>
@@ -2806,6 +2945,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
               isBatchSending={isBatchSending}
               batchProgress={batchProgress}
               waConnected={connectionStatus === 'connected'}
+              onNotify={onShowToast}
               onPreviewItem={handlePreviewQueueItem}
               onUpdateItem={(id, patch) =>
                 setStickerQueue((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)))

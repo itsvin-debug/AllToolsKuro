@@ -44,13 +44,31 @@ export default function WaSoundStickerPreview({
   const safeStartSec = parseDecimalSafe(startSec, 0);
   const fallbackEnd = audioBuffer?.duration ? Number(audioBuffer.duration.toFixed(1)) : 0;
   const safeEndSec = parseDecimalSafe(endSec, fallbackEnd);
-  const rawClip = Math.max(0, Number((safeEndSec - safeStartSec).toFixed(1)));
-  const clipDuration = audioBuffer ? Math.max(0.2, rawClip || Math.min(15, fallbackEnd || 0.2)) : rawClip;
+  const rawAudioClip = Math.max(0, Number((safeEndSec - safeStartSec).toFixed(1)));
+  const audioClipDuration = audioBuffer ? Math.max(0.2, rawAudioClip || Math.min(6, fallbackEnd || 0.2)) : 0;
 
   const vStart = Math.max(0, parseDecimalSafe(videoStartSec, 0));
   const vidNaturalDur = Number.isFinite(sourceMedia?.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : 6;
   const vEndRaw = parseDecimalSafe(videoEndSec, Math.min(vidNaturalDur, vStart + 3.5));
   const vEnd = Math.max(vStart + 0.3, Math.min(vidNaturalDur, vEndRaw || vidNaturalDur));
+  const videoClipDuration = isVideoSource ? Math.max(0.5, Number((vEnd - vStart).toFixed(1))) : 0;
+  const clipDuration = isVideoSource ? Math.max(videoClipDuration, audioClipDuration) : audioClipDuration;
+
+  const liveRangeRef = useRef({
+    vStart,
+    vEnd,
+    safeStartSec,
+    safeEndSec,
+    clipDuration
+  });
+  liveRangeRef.current = {
+    vStart,
+    vEnd,
+    safeStartSec,
+    safeEndSec,
+    clipDuration
+  };
+
   const effectiveVideoUrl = useMemo(() => {
     if (!isVideoSource) return '';
     return videoPreviewUrl || sourceMedia?.currentSrc || sourceMedia?.src || '';
@@ -118,16 +136,19 @@ export default function WaSoundStickerPreview({
     };
   }, [isVideoSource, sourceMedia, renderOptions?.motionEffect, clipDuration, drawFrame]);
 
-  // Sinkronkan auto-loop video preview pada rentang [vStart, vEnd]
+  // Sinkronkan auto-loop video preview secara real-time saat batas [vStart, vEnd] berubah
   useEffect(() => {
     const vid = previewVideoRef.current;
     if (!isVideoSource || !effectiveVideoUrl || !vid) return;
     vid.muted = true;
     try {
       if (vid.readyState >= 1) {
-        vid.currentTime = Math.min(vStart, Math.max(0, (vid.duration || vEnd) - 0.1));
+        const cur = vid.currentTime || 0;
+        if (cur < vStart - 0.05 || cur >= vEnd - 0.04) {
+          vid.currentTime = Math.min(vStart, Math.max(0, (vid.duration || vEnd) - 0.1));
+        }
       }
-      vid.play().catch(() => {});
+      if (vid.paused) vid.play().catch(() => {});
     } catch {}
   }, [isVideoSource, effectiveVideoUrl, vStart, vEnd]);
 
@@ -146,7 +167,7 @@ export default function WaSoundStickerPreview({
     elapsedRef.current = 0;
     setElapsedSec(0);
     if (!isVideoSource) drawFrame(0);
-  }, [sourceMedia, audioBuffer, startSec, endSec, isVideoSource, stopPreview, drawFrame]);
+  }, [sourceMedia, audioBuffer, startSec, endSec, videoStartSec, videoEndSec, isVideoSource, stopPreview, drawFrame]);
 
   const startPlaybackCycle = useCallback(
     async (initialOffset = 0) => {
@@ -321,16 +342,18 @@ export default function WaSoundStickerPreview({
                   preload="auto"
                   onLoadedMetadata={(e) => {
                     const vid = e.currentTarget;
+                    const { vStart: liveStart, vEnd: liveEnd } = liveRangeRef.current;
                     try {
-                      vid.currentTime = Math.min(vStart, Math.max(0, (vid.duration || vEnd) - 0.1));
+                      vid.currentTime = Math.min(liveStart, Math.max(0, (vid.duration || liveEnd) - 0.1));
                       vid.play().catch(() => {});
                     } catch {}
                   }}
                   onTimeUpdate={(e) => {
                     const vid = e.currentTarget;
-                    if (vid.currentTime >= vEnd - 0.04 || vid.currentTime < vStart - 0.05) {
+                    const { vStart: liveStart, vEnd: liveEnd } = liveRangeRef.current;
+                    if (vid.currentTime >= liveEnd - 0.04 || vid.currentTime < liveStart - 0.05) {
                       try {
-                        vid.currentTime = vStart;
+                        vid.currentTime = liveStart;
                         if (vid.paused) vid.play().catch(() => {});
                       } catch {}
                     }

@@ -9,32 +9,26 @@ const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : nu
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
 export const MAX_VIDEO_CLIP_SEC = 6;
 export const VIDEO_COMPRESS_PASSES = [
-  { size: 320, fps: 12, quality: 0.55 },
-  { size: 256, fps: 10, quality: 0.36 },
-  { size: 192, fps: 8, quality: 0.22 }
+  { size: 384, fps: 12, quality: 0.65 },
+  { size: 352, fps: 12, quality: 0.56 },
+  { size: 320, fps: 10, quality: 0.48 }
 ];
 
-// Pilih jadwal kompresi awal sesuai durasi klip (maks 3 pass cepat) agar durasi penuh <= 6s muat <= 470 KB
+// Strategi HD-First adaptif: utamakan ketajaman visual & kelancaran gerak, tetap <= 470 KB
 export function selectVideoCompressPasses(clipDur) {
   const safeDur = Math.max(0.5, Math.min(8, Number(clipDur) || 3));
-  if (safeDur <= 2.5) {
+  if (safeDur <= 3.5) {
     return [
-      { size: 320, fps: 12, quality: 0.55 },
-      { size: 256, fps: 10, quality: 0.36 },
-      { size: 192, fps: 8, quality: 0.22 }
-    ];
-  }
-  if (safeDur <= 4.0) {
-    return [
-      { size: 272, fps: 10, quality: 0.42 },
-      { size: 224, fps: 9, quality: 0.26 },
-      { size: 192, fps: 8, quality: 0.18 }
+      { size: 384, fps: 12, quality: 0.65 },
+      { size: 352, fps: 12, quality: 0.56 },
+      { size: 320, fps: 10, quality: 0.48 }
     ];
   }
   return [
-    { size: 240, fps: 8, quality: 0.32 },
-    { size: 208, fps: 8, quality: 0.22 },
-    { size: 192, fps: 7, quality: 0.17 }
+    { size: 320, fps: 10, quality: 0.54 },
+    { size: 304, fps: 10, quality: 0.46 },
+    { size: 288, fps: 9, quality: 0.40 },
+    { size: 256, fps: 9, quality: 0.34 }
   ];
 }
 

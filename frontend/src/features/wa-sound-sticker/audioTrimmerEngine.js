@@ -186,7 +186,7 @@ export async function renderTrimmedAudioBuffer(
   const safeEnd = Math.max(safeStart + 0.1, Math.min(totalDur, parseDecimalSafe(endSec, totalDur)));
   const clipDur = safeEnd - safeStart;
 
-  const targetRate = 44100;
+  const targetRate = 48000;
   const targetChannels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
   const frameCount = Math.max(1, Math.round(clipDur * targetRate));
   const gainVal = Math.max(0.5, Math.min(1.5, Number(volume) || 1.0));
@@ -199,6 +199,7 @@ export async function renderTrimmedAudioBuffer(
   const offline = new OfflineCtx(targetChannels, frameCount, targetRate);
   const src = offline.createBufferSource();
   src.buffer = audioBuffer;
+  src.loop = false;
 
   const gainNode = offline.createGain();
   if (fadeSmooth && clipDur > 0.12) {
@@ -593,7 +594,7 @@ export function remuxWebmOpusToOggOpus(webmInput) {
   ];
 
   let seq = 2;
-  let granulePos = preSkip;
+  let granulePos = 0;
   let batch = [];
   let segUsed = 0;
 
@@ -639,22 +640,34 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
 
   const dest = audioCtx.createMediaStreamDestination();
   let source = null;
+  let stopMarginTimer = null;
   let safetyTimer = null;
 
   try {
     await audioCtx.resume?.().catch(() => {});
-    const recBuf = audioCtx.createBuffer(1, trimmedBuffer.length, trimmedBuffer.sampleRate);
-    recBuf.copyToChannel(trimmedBuffer.getChannelData(0), 0);
+    const channels = Math.min(2, Math.max(1, trimmedBuffer.numberOfChannels));
+    const recBuf = audioCtx.createBuffer(channels, trimmedBuffer.length, trimmedBuffer.sampleRate);
+    for (let c = 0; c < channels; c++) {
+      recBuf.copyToChannel(trimmedBuffer.getChannelData(c), c);
+    }
 
     source = audioCtx.createBufferSource();
     source.buffer = recBuf;
+    source.loop = false;
     source.connect(dest);
 
     const chunks = [];
-    const recorder = new MediaRecorder(dest.stream, {
-      mimeType,
-      audioBitsPerSecond: 48000
-    });
+    let recorder;
+    try {
+      recorder = new MediaRecorder(dest.stream, {
+        mimeType,
+        audioBitsPerSecond: 96000
+      });
+    } catch {
+      recorder = new MediaRecorder(dest.stream, { mimeType });
+    }
+
+    const clipDurSec = Math.max(0.1, Number(trimmedBuffer.duration) || 0.5);
 
     return await new Promise((resolve, reject) => {
       recorder.ondataavailable = (ev) => {
@@ -664,6 +677,7 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
         reject(ev?.error || new Error('MediaRecorder gagal merekam audio Opus.'));
       };
       recorder.onstop = () => {
+        if (stopMarginTimer) clearTimeout(stopMarginTimer);
         if (safetyTimer) clearTimeout(safetyTimer);
         const blob = new Blob(chunks, { type: mimeType });
         if (blob.size <= 64) {
@@ -673,20 +687,23 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
         resolve(blob);
       };
       source.onended = () => {
-        setTimeout(() => {
+        if (stopMarginTimer) clearTimeout(stopMarginTimer);
+        stopMarginTimer = setTimeout(() => {
           if (recorder.state === 'recording') {
             recorder.stop();
           }
-        }, 40);
+        }, 80);
       };
 
-      recorder.start(100);
-      source.start(0);
+      // Rekam satu kontainer WebM utuh (tanpa timeslice kecil) agar tidak terpecah saat di-remux
+      recorder.start();
+      source.start(0, 0, clipDurSec);
       safetyTimer = setTimeout(() => {
         if (recorder.state === 'recording') recorder.stop();
-      }, Math.ceil((trimmedBuffer.duration + 0.8) * 1000));
+      }, Math.ceil(clipDurSec * 1000 + 850));
     });
   } finally {
+    if (stopMarginTimer) clearTimeout(stopMarginTimer);
     if (safetyTimer) clearTimeout(safetyTimer);
     try {
       source?.stop();
@@ -887,6 +904,7 @@ export function createSnippetPlayer() {
 
     const srcNode = ctx.createBufferSource();
     srcNode.buffer = audioBuffer;
+    srcNode.loop = false;
 
     const gNode = ctx.createGain();
     const gVal = Math.max(0.5, Math.min(1.5, Number(volume) || 1.0));
