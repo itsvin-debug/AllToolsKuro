@@ -35,8 +35,17 @@ export default function KuroCharacter({ state = 'idle', size = 80, className = '
           75% { transform: rotate(18deg); }
         }
         @keyframes kuro-mouth-talk {
-          0%, 100% { d: path("M 112 147 Q 120 149 128 147"); }
-          50% { d: path("M 112 147 Q 120 156 128 147"); }
+          0%, 100% { d: path("M 112 147 Q 120 149 128 147"); transform: scaleY(0.75); }
+          50% { d: path("M 112 147 Q 120 157 128 147"); transform: scaleY(1.25); }
+        }
+        @keyframes kuro-talk-bob {
+          0%, 100% { transform: translateY(0px) rotate(0deg) scaleY(1); }
+          25% { transform: translateY(-2.5px) rotate(-1.4deg) scaleY(1.02); }
+          75% { transform: translateY(-1.5px) rotate(1.4deg) scaleY(0.99); }
+        }
+        @keyframes kuro-voice-pulse {
+          0%, 100% { opacity: 0.25; transform: scale(0.92); }
+          50% { opacity: 0.95; transform: scale(1.08); }
         }
         @keyframes kuro-blink {
           0%, 94%, 98%, 100% { transform: scaleY(1); }
@@ -68,7 +77,16 @@ export default function KuroCharacter({ state = 'idle', size = 80, className = '
           transform-origin: 168px 150px;
         }
         .anim-kuro-talking-mouth {
-          animation: kuro-mouth-talk 0.22s ease-in-out infinite;
+          animation: kuro-mouth-talk 0.2s ease-in-out infinite;
+          transform-origin: 120px 149px;
+        }
+        .anim-kuro-talk-bob {
+          animation: kuro-talk-bob 0.42s ease-in-out infinite;
+          transform-origin: center bottom;
+        }
+        .anim-kuro-voice-pulse {
+          animation: kuro-voice-pulse 0.55s ease-in-out infinite;
+          transform-origin: center;
         }
         .anim-kuro-eyes {
           animation: kuro-blink 4.2s infinite;
@@ -132,7 +150,7 @@ export default function KuroCharacter({ state = 'idle', size = 80, className = '
           </linearGradient>
         </defs>
 
-        <g className="anim-kuro-body">
+        <g className={isTalking ? 'anim-kuro-talk-bob' : 'anim-kuro-body'}>
           {/* ─── 1. RAMBUT BELAKANG & KEPANGAN ─── */}
           <path
             d="M 68 135 C 55 170 72 205 105 212 C 120 215 135 212 172 205 C 185 170 172 135 168 135 Z"
@@ -443,6 +461,14 @@ export default function KuroCharacter({ state = 'idle', size = 80, className = '
           <g transform="translate(182, 70)" className="anim-kuro-anger">
             <rect x="-3" y="-3" width="26" height="26" rx="6" fill="#fee2e2" stroke="#dc2626" strokeWidth="2" />
             <text x="10" y="17" textAnchor="middle" fontSize="16" fontWeight="900" fill="#dc2626" fontFamily="sans-serif">💢</text>
+          </g>
+        )}
+
+        {/* ─── 12. GELOMBANG SUARA HALUS SAAT SEDANG BERBICARA ─── */}
+        {isTalking && (
+          <g transform="translate(178, 128)" className="anim-kuro-voice-pulse">
+            <path d="M 4 -8 Q 12 0 4 8" stroke="#fde047" strokeWidth="3.2" strokeLinecap="round" fill="none" />
+            <path d="M 12 -14 Q 23 0 12 14" stroke="#67e8f9" strokeWidth="3" strokeLinecap="round" fill="none" />
           </g>
         )}
       </svg>

@@ -29,7 +29,9 @@ import {
   ArrowRight,
   Activity,
   Eye,
-  Trash2
+  Trash2,
+  BookOpen,
+  ChevronDown
 } from 'lucide-react';
 import { copyTextToClipboard } from '../../shared/utils/clipboard';
 import { isValidPairingPhone, formatPairingCodeDisplay } from '../../shared/utils/waPhoneUtils';
@@ -140,6 +142,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   const [audioRejectError, setAudioRejectError] = useState('');
   const [multiRejectError, setMultiRejectError] = useState('');
   const [durationClampWarn, setDurationClampWarn] = useState('');
+  const [isGuideOpen, setIsGuideOpen] = useState(false);
 
   const [cropMode, setCropMode] = useState('cover'); // 'cover' | 'contain'
   const [bgStyle, setBgStyle] = useState('solid'); // 'solid' | 'blur' | 'transparent'
@@ -1706,6 +1709,90 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
         </button>
       </header>
 
+      {/* Accordion Panduan & Penjelasan Pengaturan (Tertutup Default agar Layar HP Lapang) */}
+      <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] min-w-0 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setIsGuideOpen((prev) => !prev)}
+          aria-expanded={isGuideOpen}
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 bg-neutral-50 hover:bg-yellow-50 transition-colors text-left cursor-pointer min-h-[44px]"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <BookOpen className="w-4 h-4 text-blue-700 shrink-0 stroke-[2.4]" />
+            <span className="font-black text-xs sm:text-sm uppercase tracking-tight text-black truncate">
+              Panduan &amp; Penjelasan Pengaturan
+            </span>
+          </span>
+          <span className="flex items-center gap-1.5 shrink-0">
+            <span className="px-2 py-0.5 bg-yellow-300 border border-black font-mono font-black text-[10px]">
+              {isGuideOpen ? 'TUTUP' : 'BUKA'}
+            </span>
+            <ChevronDown
+              className={`w-4 h-4 text-black transition-transform duration-200 ${isGuideOpen ? 'rotate-180' : ''}`}
+            />
+          </span>
+        </button>
+
+        {isGuideOpen && (
+          <div className="p-3.5 sm:p-4 border-t-2 border-black space-y-3.5 text-xs leading-relaxed min-w-0">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0">
+              <div className="p-3 bg-emerald-50 border-2 border-black space-y-1.5 min-w-0 break-words">
+                <h2 className="font-black text-[11px] uppercase tracking-wide text-black">
+                  Deskripsi Singkat
+                </h2>
+                <p className="text-neutral-800 font-medium">
+                  Stiker Suara WA merakit stiker 1:1 asli WhatsApp berikon speaker (<span className="font-mono font-bold">🔇/🔊</span>) yang langsung berbunyi saat diketuk. Seluruh pemrosesan video, WebP, dan Ogg/Opus dilakukan 100% lokal di perangkat Anda (Zero-Disk) tanpa menyimpan media di server.
+                </p>
+              </div>
+
+              <div className="p-3 bg-sky-50 border-2 border-black space-y-1.5 min-w-0 break-words">
+                <h2 className="font-black text-[11px] uppercase tracking-wide text-black">
+                  Tata Cara Penggunaan
+                </h2>
+                <ol className="list-decimal list-inside space-y-1 text-neutral-800 font-medium">
+                  <li>Hubungkan WA Anda di tab <strong>Koneksi WA</strong> via Kode Pairing atau QR.</li>
+                  <li>Pilih <strong>Foto/Video + Sound</strong> atau <strong>Multi Video</strong> (banyak video bersuara sekaligus).</li>
+                  <li>Atur durasi (maks 6 detik), framing, latar, atau teks meme, lalu ketuk stiker di <strong>Simulasi Live WA</strong> untuk cek gerak &amp; suara.</li>
+                  <li>Tekan <strong>Kirim</strong> langsung atau <strong>+ Ke Antrean</strong> (maks 15 item campuran) ke chat WA Anda sendiri.</li>
+                </ol>
+              </div>
+            </div>
+
+            <div className="space-y-2 min-w-0">
+              <h2 className="font-black text-[11px] uppercase tracking-wide text-black">
+                Penjelasan Pengaturan
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Foto/Video + Sound vs Multi Video</div>
+                  <p className="text-neutral-700">Mode 1 menggabungkan 1 foto/video dengan file audio terpisah atau suara video; Mode 2 memproses banyak video bersuara sekaligus dengan validasi file otomatis.</p>
+                </div>
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Potong Durasi (Maks 6 Detik)</div>
+                  <p className="text-neutral-700">Atur detik mulai dan selesai klip maupun preset cepat (3.5s, 5s, 6s Maks) agar ukuran stiker animasi tetap tajam dan muat di WhatsApp.</p>
+                </div>
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Framing 1:1 &amp; Latar Belakang</div>
+                  <p className="text-neutral-700">Pilih <strong>Crop Penuh</strong> untuk memenuhi kotak 512&times;512, atau <strong>Pas (Fit)</strong> dengan warna solid/blur/transparan agar gambar utuh tidak terpotong.</p>
+                </div>
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Teks Meme &amp; Nama Pack WA</div>
+                  <p className="text-neutral-700">Tambahkan teks meme langsung di atas/tengah/bawah stiker serta atur Nama Pack WA dan Pembuat yang tampil saat stiker dibuka di WhatsApp.</p>
+                </div>
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Simulasi Stiker WA</div>
+                  <p className="text-neutral-700">Pratinjau interaktif 1:1 untuk mengecek kelancaran animasi dan ketepatan potongan audio secara langsung sebelum dikirim.</p>
+                </div>
+                <div className="p-2.5 bg-neutral-50 border border-black space-y-0.5 min-w-0 break-words">
+                  <div className="font-black text-[11px] text-black">Antrean &amp; Koneksi WA</div>
+                  <p className="text-neutral-700">Kumpulkan hingga 15 stiker campuran untuk dikirim berurutan. Tab Koneksi WA juga menyediakan tombol <strong>Tes E2EE</strong> &amp; <strong>Reset Kunci E2EE</strong> jika dibutuhkan.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Navigasi 3 Tab Mobile (< 1024px) */}
       <nav className="grid grid-cols-3 border-2 border-black bg-white shadow-[3px_3px_0px_#000] lg:hidden">
         <button
@@ -1795,7 +1882,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                 </div>
 
                 <p className="text-[11px] font-semibold text-neutral-700 leading-snug">
-                  Pilih 1 foto (JPG/PNG/WebP) atau 1 video pendek (MP4/MOV/WebM) sebagai tampilan stiker 1:1. File audio otomatis ditolak.
+                  Pilih 1 foto (<span className="whitespace-nowrap">JPG/PNG/WebP</span>) atau 1 video pendek (<span className="whitespace-nowrap">MP4/MOV/WebM</span>) sebagai tampilan stiker 1:1. File audio otomatis ditolak.
                 </p>
 
                 <button
@@ -1807,8 +1894,18 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                     <ImageIcon className="w-5 h-5" />
                     <Film className="w-5 h-5" />
                   </div>
-                  <span className="font-black text-xs text-black break-all">
-                    {visualFileMeta ? `Ganti Visual: ${visualFileMeta.name}` : 'Pilih Foto (JPG/PNG/WebP) atau Video (MP4/MOV/WebM)'}
+                  <span
+                    className={`font-black text-xs text-black ${
+                      visualFileMeta ? 'break-all' : 'break-words'
+                    }`}
+                  >
+                    {visualFileMeta ? (
+                      `Ganti Visual: ${visualFileMeta.name}`
+                    ) : (
+                      <>
+                        Pilih Foto (<span className="whitespace-nowrap">JPG/PNG/WebP</span>) atau Video (<span className="whitespace-nowrap">MP4/MOV/WebM</span>)
+                      </>
+                    )}
                   </span>
                   <span className="text-[11px] font-semibold text-neutral-600">
                     Kotak 1:1 otomatis &bull; Diproses lokal di HP (maks 25 MB)

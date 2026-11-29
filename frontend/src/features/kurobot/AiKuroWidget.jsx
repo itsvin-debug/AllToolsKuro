@@ -133,7 +133,17 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
 
   const messagesEndRef = useRef(null);
   const typingTimerRef = useRef(null);
+  const typingSessionRef = useRef(null);
   const hasGreetedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (typingTimerRef.current) {
+        clearInterval(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Fungsi Strict Viewport Clamping & Edge-Docking (hanya kiri atau kanan)
   const clampPosition = useCallback((targetPos, openState) => {
@@ -234,34 +244,47 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
     }
   }, [messages, displayedReply, isOpen]);
 
-  // Efek mengetik bertahap karakter per karakter (Typewriter Effect + Lip-Sync)
+  // Efek mengetik bertahap cepat & nyaman dibaca (Typewriter Effect + Lip-Sync)
+  const finishActiveTyping = useCallback(() => {
+    if (typingTimerRef.current) {
+      clearInterval(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    const active = typingSessionRef.current;
+    typingSessionRef.current = null;
+    setIsTyping(false);
+    if (active) {
+      setDisplayedReply(active.clean);
+      setAnimState(active.finalAnim);
+      active.onComplete?.();
+    }
+  }, []);
+
   const streamText = useCallback((fullText, onComplete, finalAnim = 'idle') => {
     if (typingTimerRef.current) {
       clearInterval(typingTimerRef.current);
+      typingTimerRef.current = null;
     }
 
     const clean = cleanSpeechText(fullText);
+    typingSessionRef.current = { clean, onComplete, finalAnim };
     setAnimState('talking');
     setIsTyping(true);
     setDisplayedReply('');
 
     let currentIndex = 0;
-    const speed = 14;
+    const speedMs = 14;
+    const charsPerTick = 2;
 
     typingTimerRef.current = setInterval(() => {
-      currentIndex += 1;
+      currentIndex += charsPerTick;
       if (currentIndex >= clean.length) {
-        setDisplayedReply(clean);
-        clearInterval(typingTimerRef.current);
-        typingTimerRef.current = null;
-        setIsTyping(false);
-        setAnimState(finalAnim);
-        if (onComplete) onComplete();
+        finishActiveTyping();
       } else {
         setDisplayedReply(clean.slice(0, currentIndex));
       }
-    }, speed);
-  }, []);
+    }, speedMs);
+  }, [finishActiveTyping]);
 
   // Sapaan otomatis pertama kali jika nama sudah terisi
   useEffect(() => {
@@ -543,6 +566,30 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
       setInputText('');
       setMessages(prev => [...prev, { sender: 'user', text: 'Jelaskan Semua Fitur' }]);
       handleStartTourStep(0);
+      return;
+    }
+
+    // 3B. Pengetahuan langsung fitur Stiker Suara WA (Native #134 + Multi Video + Keamanan)
+    const isWaSoundStickerQuery =
+      lower.includes('stiker suara') ||
+      lower.includes('stiker audio') ||
+      lower.includes('sound sticker') ||
+      lower.includes('stiker bersuara') ||
+      lower.includes('stiker wa') ||
+      lower.includes('#134') ||
+      lower.includes('devicesecret') ||
+      (lower.includes('multi video') && (lower.includes('stiker') || lower.includes('wa')));
+
+    if (isWaSoundStickerQuery) {
+      const soundReply = `Fitur Stiker Suara WA (#134 berikon speaker) memungkinkan kamu membuat stiker 1:1 bersuara asli WhatsApp langsung di browser secara lokal (Zero-Disk), ${userName}! Tersedia 2 mode: Foto/Video + Sound dan Multi Video (maksimal durasi 6 detik), lengkap dengan Simulasi Live WA sebelum dikirim dan Antrean hingga 15 item campuran. Koneksi WA memakai Kode Pairing/QR dengan isolasi perangkat ganda (deviceId + deviceSecret) tanpa menyimpan media di server.`;
+      setInputText('');
+      setMessages(prev => [...prev, { sender: 'user', text: textToSend }]);
+      streamText(soundReply, () => {
+        setMessages(prev => [
+          ...prev,
+          { sender: 'ai', text: soundReply, animation: 'idle', toolId: 'waSoundSticker' }
+        ]);
+      });
       return;
     }
 
@@ -1010,8 +1057,14 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
             }`}
           >
             <div className="flex items-center gap-2.5 pointer-events-none">
-              <div className="w-10 h-10 rounded-xl bg-blue-600 border-2 border-black overflow-hidden shrink-0 shadow-[2px_2px_0px_#000000] flex items-center justify-center p-0.5">
-                <KuroCharacter state={animState} size={38} />
+              <div
+                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-blue-600 border-2 border-black overflow-hidden shrink-0 flex items-center justify-center p-0.5 transition-all duration-200 ${
+                  isTyping
+                    ? 'ring-2 ring-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.65)] scale-[1.03]'
+                    : 'shadow-[2px_2px_0px_#000000]'
+                }`}
+              >
+                <KuroCharacter state={isTyping ? 'talking' : animState} size={48} />
               </div>
               <div className="flex flex-col">
                 <div className="flex items-center gap-1.5">
@@ -1022,7 +1075,7 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
                 </div>
                 <span className="text-[10px] text-neutral-600 font-mono font-bold flex items-center gap-1">
                   <span className={`w-1.5 h-1.5 rounded-full ${angerState.isAngry ? 'bg-rose-500' : 'bg-emerald-500'} animate-pulse`} />
-                  {angerState.isAngry ? 'Sedang Ngambek' : 'Siap Membantu'}
+                  {angerState.isAngry ? 'Sedang Ngambek' : isTyping ? 'Sedang Menjelaskan...' : 'Siap Membantu'}
                 </span>
               </div>
             </div>
@@ -1117,8 +1170,8 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
                 }`}
               >
                 {m.sender === 'ai' && (
-                  <div className="w-7 h-7 rounded-lg bg-blue-600 border-2 border-black overflow-hidden shrink-0 mt-0.5 flex items-center justify-center p-0.5 shadow-[1.5px_1.5px_0px_#000000]">
-                    <KuroCharacter state={m.animation || 'idle'} size={28} />
+                  <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-blue-600 border-2 border-black overflow-hidden shrink-0 mt-0.5 flex items-center justify-center p-0.5 shadow-[1.5px_1.5px_0px_#000000]">
+                    <KuroCharacter state={m.animation || 'idle'} size={40} />
                   </div>
                 )}
                 
@@ -1203,13 +1256,17 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
               </div>
             ))}
 
-            {/* Bubble Respons Typewriter Streaming */}
+            {/* Bubble Respons Typewriter Streaming (Ketuk untuk tampil penuh seketika) */}
             {isTyping && displayedReply && (
-              <div className="flex gap-2 items-start justify-start">
-                <div className="w-7 h-7 rounded-lg bg-blue-600 border-2 border-black overflow-hidden shrink-0 mt-0.5 flex items-center justify-center p-0.5 shadow-[1.5px_1.5px_0px_#000000]">
-                  <KuroCharacter state="talking" size={28} />
+              <div className="flex gap-2.5 items-start justify-start">
+                <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-blue-600 border-2 border-black overflow-hidden shrink-0 mt-0.5 flex items-center justify-center p-0.5 ring-2 ring-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.55)]">
+                  <KuroCharacter state="talking" size={48} />
                 </div>
-                <div className="p-3 rounded-xl border-2 border-black bg-white text-neutral-900 shadow-[2px_2px_0px_#000000] max-w-[85%] text-xs leading-relaxed font-sans text-left">
+                <div
+                  onClick={finishActiveTyping}
+                  title="Ketuk untuk tampilkan jawaban lengkap seketika"
+                  className="p-3 rounded-xl border-2 border-black bg-white text-neutral-900 shadow-[2px_2px_0px_#000000] max-w-[82%] text-xs leading-relaxed font-sans text-left cursor-pointer"
+                >
                   <p className="whitespace-pre-line">{displayedReply}</p>
                   <span className="inline-block w-1.5 h-3 ml-1 bg-blue-600 animate-pulse" />
                 </div>
@@ -1230,6 +1287,13 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
               className="px-2.5 py-1 rounded-md bg-white hover:bg-blue-50 text-blue-700 border border-black text-[11px] font-bold font-mono shrink-0 cursor-pointer shadow-[1px_1px_0px_#000000] transition-colors"
             >
               Jelaskan Semua Fitur
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSendMessage('bagaimana cara pakai Stiker Suara WA?')}
+              className="px-2.5 py-1 rounded-md bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-black text-[11px] font-bold font-mono shrink-0 cursor-pointer shadow-[1px_1px_0px_#000000] transition-colors"
+            >
+              Stiker Suara WA
             </button>
             <button
               type="button"

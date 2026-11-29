@@ -8,7 +8,7 @@
 [![Vercel](https://img.shields.io/badge/Deployment-Vercel_Serverless-000000?style=flat-square&logo=vercel&logoColor=white)](https://vercel.com/)
 [![License](https://img.shields.io/badge/License-MIT-000000?style=flat-square&logo=opensourceinitiative&logoColor=white)](LICENSE)
 
-Kuro Studio adalah suite utilitas digital multi-mesin yang dirancang dengan arsitektur hybrid modern: antarmuka web reaktif berbasis React dan Vite, lapisan serverless API berbasis Node.js pada Vercel, serta pekerja scraping berkecepatan tinggi berbasis Python. Sistem ini menggabungkan 13 modul produktivitas media, bypass proteksi tautan perantara, konversi dokumen kecerdasan buatan, dan CLI terintegrasi bernama `opkuro`.
+Kuro Studio adalah suite utilitas digital multi-mesin yang dirancang dengan arsitektur hybrid modern: antarmuka web reaktif berbasis React dan Vite, lapisan serverless API berbasis Node.js pada Vercel, worker Python, serta layanan E2EE WhatsApp real-time (`wa-backend/`). Sistem ini menggabungkan 20 modul produktivitas media (termasuk **Stiker Suara WA** native `#134`, **WA View Once Vault**, dan **Code to Video Studio**), bypass proteksi tautan perantara, konversi dokumen kecerdasan buatan, asisten **KuroBot** dengan Tur 20 Fitur, dan CLI terintegrasi bernama `opkuro`.
 
 ---
 
@@ -67,6 +67,9 @@ Berikut adalah daftar modul yang tersedia pada Kuro Studio:
 | `manhwaFinder` | **Rekomendasi Manhwa** | Komik Webtoon Korea | Temukan komik Korea (Manhwa) terpopuler dengan filter genre, rating pembaca, cover jernih, dan rangkuman jalan cerita seru. | Aktif |
 | `ipChecker` | **IP & DNS Checker** | Analisis Jaringan | Pantau telemetri alamat IP publik, ISP, ASN, koordinat lokasi, dan deteksi VPN/Proxy secara real-time. | Aktif |
 | `tiktokStalker` | **Social Media Stalker** | Multi-Platform OSINT | Rekognisi intelijen profil anonim untuk TikTok, Instagram, X (Twitter), dan GitHub tanpa login dan tanpa jejak tayangan. | Aktif |
+| `waViewOnce` | **WA View Once Vault** | WA Media Vault | Simpan media sekali lihat (foto & video View Once) WhatsApp secara real-time melalui perangkat tertaut lokal di browser. | Aktif |
+| `codeToVideo` | **Code to Video Studio** | 3D Render & MP4 Video | Ubah kode HTML/CSS/JS menjadi video animasi 3D sinematik dengan partikel, awan, dan ekspor MP4/WebM lokal. | Aktif |
+| `waSoundSticker` | **Stiker Suara WA** | Native WA Sound Sticker | Studio pembuat stiker suara asli WhatsApp (`#134`) berikon speaker dari foto/video 1:1 (Animated WebP + Ogg/Opus client-side, Zero-Disk) lengkap dengan Multi Video & Antrean campuran. | Aktif |
 <!-- AUTO-FEATURES-END -->
 
 ### Detail Spesifikasi Modul Inti
@@ -112,6 +115,21 @@ Rekognisi dan intelijen profil media sosial 100% anonim tanpa login dan tanpa je
 Pusat pemantauan jaringan real-time:
 - **Analisis Jaringan**: Mendeteksi alamat IP publik (IPv4 / IPv6), nama penyedia layanan internet (ISP), Autonomous System Number (ASN), serta koordinat lokasi geografis.
 - **Deteksi Keamanan**: Mengidentifikasi apakah koneksi menggunakan VPN, proxy publik, atau node Tor.
+
+#### H. Stiker Suara WA (Native WhatsApp Audio Sticker Studio)
+Studio stiker audio asli WhatsApp (`#134`) yang memproses seluruh media 100% di sisi browser (*client-side*):
+- **Protokol Native `#134`**: Mengemas pasangan `StickerMessage` (WebP `1:1` 512×512) + `AudioMessage` (`audio/ogg; codecs=opus` RFC 7845 melalui Web Audio API & remux pure JS) agar muncul sebagai stiker bersuara asli berikon speaker (`🔇`/`🔊`) di WhatsApp.
+- **2 Mode Pembuatan Fleksibel**:
+  - **Foto/Video + Sound**: Menggabungkan 1 visual foto/video dengan file audio eksternal atau trek suara asli video, dilengkapi validasi file otomatis & preset efek gerak foto.
+  - **Multi Video (Batch)**: Memproses hingga 10 video bersuara sekaligus dengan penyuntingan durasi video/audio terpadu, framing, latar belakang, teks meme, dan metadata **Nama Pack WA & Pembuat**.
+- **Simulasi Stiker WA Interaktif**: Pratinjau chat 1:1 *real-time* (video *auto-loop* + teks meme + toggle speaker) untuk memeriksa gerak dan potongan audio (hingga **6 detik**) sebelum dikirim.
+- **Kompresi WebP Adaptif & Antrean Campuran**: Ekstraksi frame mulus via `requestVideoFrameCallback` dengan batas ukuran aman WhatsApp `<= 470 KB` serta antrean sequential hingga 15 item campuran langsung ke chat WA pribadi via Kode Pairing atau QR.
+
+#### I. KuroBot (Asisten AI & Tur Interaktif 20 Fitur)
+Asisten maskot interaktif berbasis SVG + CSS keyframes yang menyatu di seluruh halaman:
+- **Tur Fitur 20 Langkah (`1/20` – `20/20`)**: Sorotan spotlight interaktif ke setiap kartu alat utama di Beranda termasuk **Stiker Suara WA**, lengkap dengan deskripsi, tata cara penggunaan, dan pintasan `Buka Fitur`.
+- **Animasi Ketikan & Karakter Berbicara Tersinkron**: Teks jawaban dan panduan tur diketik cepat menggunakan hook `useTypewriter` sambil mengaktifkan animasi karakter berbicara secara sinkron di jendela Tur Fitur maupun Chat Bot.
+- **Proteksi Etika & Ergonomi**: Validasi nama panggilan pengguna, sistem peringatan 3x dengan cooldown 30 menit (*3-Strike Anger System*), serta docking menempel tepi kiri/kanan di PC & Mobile.
 
 ---
 
@@ -224,11 +242,24 @@ Aplikasi frontend akan aktif di `http://localhost:5173` dan server backend lokal
 
 ---
 
-## 5. Sistem Proteksi Repositori Publik (Env Guard)
+## 5. Sistem Proteksi Repositori Publik (Env Guard) & Hardening Keamanan
 
-Repositori ini menerapkan sistem keamanan `EnvGuard` (`backend/src/middlewares/envGuard.js` dan `api/_envGuard.js`):
+Repositori ini menerapkan sistem keamanan `EnvGuard` (`backend/src/middlewares/envGuard.js` dan `api/_envGuard.js`) serta pengerasan arsitektur pada layanan WhatsApp (`wa-backend/`) dan frontend:
 - Saat dijalankan pada mode kloning publik (tanpa `ADMIN_PASSWORD` atau `KURO_ADMIN_SECRET`), seluruh endpoint mutasi administratif (`/api/admin/*`, `/api/locked-tools`) otomatis terkunci dengan respons `403 Forbidden` terstandarisasi.
 - Seluruh verifikasi kredensial divalidasi secara kriptografis di sisi server; tidak ada password, secret token, atau kunci enkripsi yang tertanam pada bundle JavaScript sisi klien.
+
+### Arsitektur Keamanan & Privasi (`wa-backend/` Security Hardening)
+- **Keaslian Pustaka Protokol**: Menggunakan `@whiskeysockets/baileys@6.7.24` langsung dari registry npm resmi tanpa dependensi tercemar.
+- **Isolasi Multi-Perangkat 2-Lapis**: Setiap browser/perangkat memakai pasangan `deviceId` dan `deviceSecret` yang diverifikasi konstan waktu melalui `crypto.timingSafeEqual`, sehingga sesi WhatsApp antar perangkat tidak pernah saling tertukar atau dibajak.
+- **Pemrosesan Media Zero-Disk**: Seluruh pengiriman stiker WebP & audio Ogg/Opus diproses 100% di RAM tanpa pernah menulis atau menyimpan file media pengguna ke disk server Render.
+- **Zero-PII Log Masking**: Nomor WhatsApp, alamat LID, dan `deviceId` otomatis disamarkan di seluruh output log server.
+- **Strict CORS & Header Keamanan**: Pembatasan origin ketat via environment variable `ALLOWED_ORIGINS` (domain Vercel, runtime APK Capacitor, dan localhost pengembangan), HTTP Security Headers pada `vercel.json` & Express, serta `sourcemap: false` pada build produksi (`frontend/vite.config.js`).
+- **Anti-Abuse Rate Limiting & Batas Payload**: Rate limit khusus permintaan Kode Pairing dan pengiriman stiker serta batas maksimum payload Socket.IO `2 MB`.
+
+### Konfigurasi Environment Variable Tambahan (`wa-backend/`)
+| Variabel | Fungsi | Contoh Nilai |
+|:---|:---|:---|
+| `ALLOWED_ORIGINS` | Daftar origin CORS yang diizinkan mengakses `wa-backend/` (dipisah koma) | `https://alltoolskuro.vercel.app,http://localhost:5173,capacitor://localhost` |
 
 ---
 

@@ -12,7 +12,7 @@ export function cleanSpeechText(text) {
     .trim();
 }
 
-// Katalog 17 utilitas AllToolsKuro lengkap berurutan 100% sesuai DAFTAR ALAT UTAMA (kiri ke kanan, atas ke bawah)
+// Katalog 20 utilitas AllToolsKuro lengkap berurutan sesuai DAFTAR ALAT UTAMA (kiri ke kanan, atas ke bawah)
 export const KURO_TOOLS_CATALOG = [
   {
     id: 'downloader',
@@ -146,5 +146,12 @@ export const KURO_TOOLS_CATALOG = [
     tag: '3D Render & MP4 Video',
     desc: 'Ubah kode visual HTML/CSS/JS menjadi video animasi 3D sinematik dengan efek awan, partikel udara, dan ekspor MP4 langsung di browser.',
     howToUse: 'Pilih template animasi atau ketik kode HTML/Canvas kamu, sesuaikan rotasi 3D dan partikel di panel visual, lalu klik Mulai Render Video untuk mengunduh berkas MP4/WebM.'
+  },
+  {
+    id: 'waSoundSticker',
+    name: 'Stiker Suara WA',
+    tag: 'WA SOUND',
+    desc: 'Buat stiker audio asli WhatsApp berikon speaker (#134 WebP 1:1 + Ogg/Opus) dari foto atau video, lengkap dengan simulasi live sebelum dikirim & diproses 100% lokal (Zero-Disk).',
+    howToUse: 'Tautkan WA di tab Koneksi WA via Kode Pairing/QR, pilih mode Foto/Video + Sound atau Multi Video (maks 6 detik), cek hasil di Simulasi Live WA, lalu tekan Kirim atau + Ke Antrean (maks 15 item).'
   }
 ];

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import KuroCharacter from './KuroCharacter';
 import { cleanSpeechText } from './kurobotCatalog';
+import { useTypewriter } from './useTypewriter';
 
 function rectsOverlap(a, b, pad = 10) {
   if (!a || !b) return false;
@@ -190,10 +191,24 @@ export default function TourSpotlightOverlay({
     };
   }, [tool?.id, stepIndex, measureAndPlace]);
 
+  const cleanDesc = cleanSpeechText(tool?.desc || '');
+  const cleanHow = cleanSpeechText(tool?.howToUse || '');
+  const combinedSpeech = tool ? `${cleanDesc}\n${cleanHow}` : '';
+  const { displayedText, isTyping, skipTyping } = useTypewriter(combinedSpeech, {
+    speedMs: 14,
+    charsPerTick: 2,
+    enabled: Boolean(tool)
+  });
+
   if (!tool) return null;
 
   const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
   const isLastStep = stepIndex >= totalSteps - 1;
+  const typedDesc = displayedText.slice(0, cleanDesc.length);
+  const typedHow =
+    displayedText.length > cleanDesc.length + 1
+      ? displayedText.slice(cleanDesc.length + 1)
+      : '';
 
   // Hitung koordinat badge panah kecil di luar kartu target
   let badgeStyle = null;
@@ -215,14 +230,14 @@ export default function TourSpotlightOverlay({
   let cardPositionClass = '';
   if (isMobile) {
     cardPositionClass = placement === 'top'
-      ? 'fixed top-[68px] left-3 right-3 mx-auto w-[calc(100vw-24px)] max-h-[32vh]'
-      : 'fixed bottom-[76px] left-3 right-3 mx-auto w-[calc(100vw-24px)] max-h-[32vh]';
+      ? 'fixed top-[68px] left-3 right-3 mx-auto w-[calc(100vw-24px)] max-h-[38vh]'
+      : 'fixed bottom-[76px] left-3 right-3 mx-auto w-[calc(100vw-24px)] max-h-[38vh]';
   } else if (placement === 'left-bottom') {
-    cardPositionClass = 'fixed bottom-5 left-5 w-[350px] max-h-[280px]';
+    cardPositionClass = 'fixed bottom-5 left-5 w-[360px] max-h-[310px]';
   } else if (placement === 'top-right') {
-    cardPositionClass = 'fixed top-20 right-5 w-[350px] max-h-[280px]';
+    cardPositionClass = 'fixed top-20 right-5 w-[360px] max-h-[310px]';
   } else {
-    cardPositionClass = 'fixed bottom-5 right-5 w-[350px] max-h-[280px]';
+    cardPositionClass = 'fixed bottom-5 right-5 w-[360px] max-h-[310px]';
   }
 
   return (
@@ -267,11 +282,17 @@ export default function TourSpotlightOverlay({
         aria-label={`Tur Fitur ${tool.name}`}
         className={`${cardPositionClass} z-50 rounded-2xl border-2 border-black bg-white text-black shadow-[5px_5px_0px_#000000] flex flex-col overflow-hidden`}
       >
-        {/* Header Ringkas */}
+        {/* Header Ringkas dengan Avatar Diperbesar & Animasi Berbicara */}
         <div className="px-3 py-2 bg-neutral-50 border-b-2 border-black flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-blue-600 border-2 border-black overflow-hidden shrink-0 flex items-center justify-center p-0.5 shadow-[1.5px_1.5px_0px_#000]">
-              <KuroCharacter state="wave" size={24} />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-blue-600 border-2 border-black overflow-hidden shrink-0 flex items-center justify-center p-0.5 transition-all duration-200 ${
+                isTyping
+                  ? 'ring-2 ring-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.65)] scale-[1.03]'
+                  : 'shadow-[2px_2px_0px_#000]'
+              }`}
+            >
+              <KuroCharacter state={isTyping ? 'talking' : 'wave'} size={48} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -280,9 +301,18 @@ export default function TourSpotlightOverlay({
                 </span>
                 <span className="font-black text-xs text-black truncate">{tool.name}</span>
               </div>
-              <span className="text-[10px] font-mono font-bold text-blue-700 block truncate">
-                [{tool.tag}]
-              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-mono font-bold text-blue-700 truncate">
+                  [{tool.tag}]
+                </span>
+                {isTyping && (
+                  <span className="inline-flex items-center gap-0.5 text-[9px] font-mono font-black text-emerald-700 shrink-0">
+                    <span className="w-1 h-2 bg-emerald-500 rounded-full animate-pulse" />
+                    <span className="w-1 h-3 bg-emerald-600 rounded-full animate-pulse" />
+                    <span className="w-1 h-1.5 bg-emerald-500 rounded-full animate-pulse" />
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -308,12 +338,30 @@ export default function TourSpotlightOverlay({
           </div>
         </div>
 
-        {/* Deskripsi & Cara Pakai Ringkas */}
-        <div className="px-3 py-2 overflow-y-auto flex-1 space-y-1 text-[11px] sm:text-xs leading-snug custom-scrollbar">
-          <p className="text-neutral-900 font-semibold">{cleanSpeechText(tool.desc)}</p>
-          <p className="text-neutral-700 font-medium">
-            <span className="font-black text-black">Cara pakai:</span> {cleanSpeechText(tool.howToUse)}
+        {/* Deskripsi & Cara Pakai Typewriter (Ketuk area teks untuk tampil penuh seketika) */}
+        <div
+          onClick={() => {
+            if (isTyping) skipTyping();
+          }}
+          title={isTyping ? 'Ketuk untuk tampilkan teks lengkap seketika' : undefined}
+          className={`px-3 py-2 overflow-y-auto flex-1 space-y-1 text-[11px] sm:text-xs leading-snug custom-scrollbar ${
+            isTyping ? 'cursor-pointer' : ''
+          }`}
+        >
+          <p className="text-neutral-900 font-semibold">
+            {typedDesc}
+            {isTyping && displayedText.length <= cleanDesc.length && (
+              <span className="inline-block w-1.5 h-3 ml-1 align-middle bg-blue-600 animate-pulse" />
+            )}
           </p>
+          {(typedHow || displayedText.length > cleanDesc.length) && (
+            <p className="text-neutral-700 font-medium">
+              <span className="font-black text-black">Cara pakai:</span> {typedHow}
+              {isTyping && (
+                <span className="inline-block w-1.5 h-3 ml-1 align-middle bg-blue-600 animate-pulse" />
+              )}
+            </p>
+          )}
         </div>
 
         {/* Tombol Navigasi Tur */}
