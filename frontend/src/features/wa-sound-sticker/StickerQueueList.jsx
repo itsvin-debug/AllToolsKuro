@@ -128,7 +128,7 @@ export default function StickerQueueList({
             return (
               <div
                 key={item.id}
-                className="border-2 border-black bg-neutral-50 p-2.5 space-y-2 min-w-0"
+                className="border-2 border-black bg-neutral-50 p-2.5 space-y-2 min-w-0 max-w-full overflow-hidden"
               >
                 <div className="flex items-start gap-2.5 min-w-0">
                   {/* Thumbnail 1:1 dengan ikon speaker pojok kiri atas */}
@@ -244,10 +244,10 @@ export default function StickerQueueList({
                 </div>
 
                 {isEditing && (
-                  <div className="p-2.5 bg-white border border-black space-y-2 text-[11px]">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="font-black text-[10px] uppercase block mb-0.5">
+                  <div className="p-2.5 bg-white border border-black space-y-2 text-[11px] min-w-0 max-w-full overflow-hidden">
+                    <div className="grid grid-cols-2 gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <label className="font-black text-[10px] uppercase block mb-0.5 truncate">
                           Mulai (s):
                         </label>
                         <input
@@ -258,10 +258,11 @@ export default function StickerQueueList({
                           value={Number(item.startSec ?? 0)}
                           onChange={(e) => {
                             const maxD = Math.max(0.5, Number(item.totalDuration) || 8);
+                            const maxRange = item.visualKind === 'video' || item.sourceKind === 'multi-video' ? 6 : 8;
                             const nextStart = Math.max(0, Math.min(maxD - 0.5, Number(e.target.value) || 0));
-                            let nextEnd = Number(item.endSec ?? Math.min(maxD, nextStart + 5));
+                            let nextEnd = Number(item.endSec ?? Math.min(maxD, nextStart + 3.5));
                             if (nextEnd - nextStart < 0.5) nextEnd = Math.min(maxD, nextStart + 0.5);
-                            if (nextEnd - nextStart > 8) nextEnd = Math.min(maxD, nextStart + 8);
+                            if (nextEnd - nextStart > maxRange) nextEnd = Math.min(maxD, nextStart + maxRange);
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
@@ -274,11 +275,11 @@ export default function StickerQueueList({
                             }
                             onUpdateItem?.(item.id, patch);
                           }}
-                          className="w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white"
+                          className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white box-border"
                         />
                       </div>
-                      <div>
-                        <label className="font-black text-[10px] uppercase block mb-0.5">
+                      <div className="min-w-0">
+                        <label className="font-black text-[10px] uppercase block mb-0.5 truncate">
                           Selesai (s):
                         </label>
                         <input
@@ -286,13 +287,14 @@ export default function StickerQueueList({
                           step="0.5"
                           min="0.5"
                           max={Math.max(1, Number(item.totalDuration) || 8).toFixed(1)}
-                          value={Number(item.endSec ?? 5)}
+                          value={Number(item.endSec ?? 3.5)}
                           onChange={(e) => {
                             const maxD = Math.max(0.5, Number(item.totalDuration) || 8);
-                            const nextEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || 5));
+                            const maxRange = item.visualKind === 'video' || item.sourceKind === 'multi-video' ? 6 : 8;
+                            const nextEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || 3.5));
                             let nextStart = Number(item.startSec ?? 0);
                             if (nextEnd - nextStart < 0.5) nextStart = Math.max(0, nextEnd - 0.5);
-                            if (nextEnd - nextStart > 8) nextStart = Math.max(0, nextEnd - 8);
+                            if (nextEnd - nextStart > maxRange) nextStart = Math.max(0, nextEnd - maxRange);
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
@@ -305,13 +307,13 @@ export default function StickerQueueList({
                             }
                             onUpdateItem?.(item.id, patch);
                           }}
-                          className="w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white"
+                          className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white box-border"
                         />
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
-                      <div className="sm:col-span-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end min-w-0">
+                      <div className="sm:col-span-2 min-w-0">
                         <label className="font-black text-[10px] uppercase block mb-0.5">
                           Teks Meme Opsional:
                         </label>
@@ -321,17 +323,17 @@ export default function StickerQueueList({
                           value={item.stickerText || ''}
                           onChange={(e) => onUpdateItem?.(item.id, { stickerText: e.target.value, status: 'ready', error: null })}
                           placeholder="Kosongkan jika tanpa teks"
-                          className="w-full border border-black px-2 py-1 font-bold text-xs bg-white"
+                          className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-bold text-xs bg-white box-border"
                         />
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <label className="font-black text-[10px] uppercase block mb-0.5">
                           Framing 1:1:
                         </label>
                         <select
                           value={item.cropMode || 'cover'}
                           onChange={(e) => onUpdateItem?.(item.id, { cropMode: e.target.value, status: 'ready', error: null })}
-                          className="w-full border border-black px-2 py-1 font-bold text-xs bg-white cursor-pointer"
+                          className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-bold text-xs bg-white cursor-pointer"
                         >
                           <option value="cover">Crop Penuh</option>
                           <option value="contain">Pas (Fit)</option>

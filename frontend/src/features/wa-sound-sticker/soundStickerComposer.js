@@ -7,6 +7,14 @@ import {
 
 const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
+export const MAX_VIDEO_CLIP_SEC = 6;
+export const VIDEO_COMPRESS_PASSES = [
+  { size: 352, fps: 14, maxFrames: 42, quality: 0.62 },
+  { size: 320, fps: 12, maxFrames: 36, quality: 0.52 },
+  { size: 288, fps: 12, maxFrames: 32, quality: 0.42 },
+  { size: 256, fps: 10, maxFrames: 28, quality: 0.34 },
+  { size: 240, fps: 10, maxFrames: 24, quality: 0.26 }
+];
 
 /**
  * Validasi ketat file unggahan (MIME + ekstensi) per kolom unggah di Mode A dan Mode B.
@@ -421,6 +429,29 @@ export function fitAnimatedFramesWithinLimit(frames = [], meta = {}, canvasSize 
 }
 
 /**
+ * Potong frame dari bagian akhir secara proporsional agar durasi tetap >= 10 fps (halus, tidak patah-patah).
+ */
+export function trimTailFramesWithinLimit(frames = [], meta = {}, canvasSize = 240, maxBytes = MAX_ANIMATED_WEBP_BYTES) {
+  let working = frames.map((f) => ({ ...f }));
+  let muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+
+  while (muxed.byteLength > maxBytes && working.length > 2) {
+    const ratio = maxBytes / Math.max(maxBytes + 1, muxed.byteLength);
+    const stepDrop = Math.max(1, working.length - Math.max(2, Math.floor(working.length * ratio * 0.94)));
+    working = working.slice(0, Math.max(2, working.length - stepDrop));
+    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+  }
+
+  if (muxed.byteLength > maxBytes) {
+    throw new Error(
+      `Ukuran WebP animasi (${(muxed.byteLength / 1024).toFixed(1)} KB) masih melebihi batas aman ${(maxBytes / 1024).toFixed(0)} KB. Potong durasi video lebih pendek (maks 3.5–6 detik).`
+    );
+  }
+  validateWaWebpBinary(muxed, { expectAnimated: true, enforceAnimCap: true });
+  return muxed;
+}
+
+/**
  * Bungkus WebP statis menjadi Animated WebP 2-frame ringan (VP8X+ANIM+2xANMF+EXIF) agar kompatibel dengan Stiker Audio WA.
  */
 export function wrapStaticWebpToAnimatedWebp(staticWebpBytes, meta = {}) {
@@ -452,6 +483,8 @@ export function wrapStaticWebpToAnimatedWebp(staticWebpBytes, meta = {}) {
  */
 export function renderStickerCanvasFrame(ctx, sourceMedia, options = {}, tSec = 0) {
   if (!ctx) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   const size = Math.max(64, Number(options.canvasSize) || ctx.canvas?.width || 512);
   const scale = size / 512;
   const {
@@ -613,11 +646,13 @@ async function decodeWebpFrameDrawable(webpBytes) {
 }
 
 // Perkecil & kompres ulang frame WebP yang sudah diekstrak tanpa mengulang decode video MP4
-async function reencodeFramesToSize(framesPayload, targetSize, quality) {
+async function reencodeFramesToSize(framesPayload, targetSize, quality, overrideDurationMs = null) {
   const canvas = document.createElement('canvas');
   canvas.width = targetSize;
   canvas.height = targetSize;
   const ctx = canvas.getContext('2d', { alpha: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   const resized = [];
   try {
     for (const frame of framesPayload) {
@@ -629,7 +664,7 @@ async function reencodeFramesToSize(framesPayload, targetSize, quality) {
         decoded.cleanup();
       }
       const webpBytes = await canvasToWebpBytes(canvas, quality);
-      resized.push({ webpBytes, durationMs: frame.durationMs });
+      resized.push({ webpBytes, durationMs: overrideDurationMs || frame.durationMs });
     }
     return resized;
   } finally {
@@ -656,7 +691,9 @@ export async function buildWaWebpStickerBlob({
   canvas.width = 512;
   canvas.height = 512;
   const ctx = canvas.getContext('2d', { alpha: true });
-  let baseFrames = [];
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  let masterFrames = [];
 
   try {
     const needsAnim = Boolean(isAnimated && (isVideoEl || renderOptions.motionEffect !== 'static'));
@@ -678,56 +715,65 @@ export async function buildWaWebpStickerBlob({
 
     const rawStart = Math.max(0, Number(renderOptions.videoStartSec ?? 0));
     const rawEnd = Number(renderOptions.videoEndSec ?? 0);
+    const maxAllowedDur = isVideoEl ? MAX_VIDEO_CLIP_SEC : 8;
     const clipDur = rawEnd > rawStart
-      ? Math.max(0.5, Math.min(8, rawEnd - rawStart))
-      : Math.max(0.5, Math.min(8, Number(durationSec) || 3));
+      ? Math.max(0.5, Math.min(maxAllowedDur, rawEnd - rawStart))
+      : Math.max(0.5, Math.min(maxAllowedDur, Number(durationSec) || 3));
     const videoTotalDur = isVideoEl && Number.isFinite(sourceMedia.duration) && sourceMedia.duration > 0
       ? sourceMedia.duration
       : clipDur;
     const seekBase = Math.min(Math.max(0, videoTotalDur - 0.1), rawStart);
 
-    // Sampling 1x di 256x256 (maks 16-24 frame) agar proses di HP selesai ~1-3 detik
-    const baseSize = 256;
-    const baseFps = clipDur <= 3 ? 8 : 6;
-    const maxFrameCap = clipDur <= 3 ? 22 : 20;
-    const baseQuality = clipDur <= 3 ? 0.40 : 0.34;
-    const totalFrames = Math.min(24, Math.max(2, Math.min(maxFrameCap, Math.round(clipDur * baseFps))));
-    const stepSec = clipDur / totalFrames;
-    const frameDurationMs = Math.max(40, Math.round(stepSec * 1000));
+    // Ekstrak master frame 1x di Pass 1 (352px, 14 fps, max 42 frame) lalu re-sample tanpa re-seek
+    const pass1 = VIDEO_COMPRESS_PASSES[0];
+    const pass1StepSec = 1 / pass1.fps;
+    const pass1DurationMs = Math.max(60, Math.round(1000 / pass1.fps));
+    const masterCount = Math.min(pass1.maxFrames, Math.max(2, Math.round(clipDur * pass1.fps)));
 
-    canvas.width = baseSize;
-    canvas.height = baseSize;
+    canvas.width = pass1.size;
+    canvas.height = pass1.size;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
-    for (let i = 0; i < totalFrames; i++) {
-      const tSec = i * stepSec;
+    for (let i = 0; i < masterCount; i++) {
+      const tSec = i * pass1StepSec;
       if (isVideoEl) {
         const seekTime = videoTotalDur > 0.1 ? (seekBase + (tSec % videoTotalDur)) % videoTotalDur : 0;
         await seekVideoFast(sourceMedia, seekTime);
       }
 
-      renderStickerCanvasFrame(ctx, sourceMedia, { ...renderOptions, canvasSize: baseSize }, tSec);
-      const webpBytes = await canvasToWebpBytes(canvas, baseQuality);
-      baseFrames.push({ webpBytes, durationMs: frameDurationMs });
-      onProgress?.(Math.min(80, Math.round(((i + 1) / totalFrames) * 80)));
+      renderStickerCanvasFrame(ctx, sourceMedia, { ...renderOptions, canvasSize: pass1.size }, tSec);
+      const webpBytes = await canvasToWebpBytes(canvas, pass1.quality);
+      masterFrames.push({ webpBytes, durationMs: pass1DurationMs });
+      onProgress?.(Math.min(72, Math.round(((i + 1) / masterCount) * 72)));
     }
 
-    let workingFrames = baseFrames;
-    let workingSize = baseSize;
+    let workingFrames = masterFrames;
+    let workingSize = pass1.size;
     let finalMuxed = muxAnimatedWebp(workingFrames, packMeta, workingSize, { enforceAnimCap: false });
 
-    const resizeSteps = [
-      { size: 224, quality: 0.27 },
-      { size: 192, quality: 0.21 }
-    ];
-    for (const step of resizeSteps) {
+    for (let pIdx = 1; pIdx < VIDEO_COMPRESS_PASSES.length; pIdx++) {
       if (finalMuxed.byteLength <= MAX_ANIMATED_WEBP_BYTES) break;
-      workingFrames = await reencodeFramesToSize(baseFrames, step.size, step.quality);
-      workingSize = step.size;
+      const pass = VIDEO_COMPRESS_PASSES[pIdx];
+      const passStepSec = 1 / pass.fps;
+      const passDurationMs = Math.max(60, Math.round(1000 / pass.fps));
+      const targetCount = Math.min(pass.maxFrames, Math.max(2, Math.round(clipDur * pass.fps)));
+
+      const sampled = [];
+      for (let i = 0; i < targetCount; i++) {
+        const tTarget = i * passStepSec;
+        const mIdx = Math.min(masterFrames.length - 1, Math.round(tTarget * pass1.fps));
+        sampled.push(masterFrames[mIdx]);
+      }
+
+      workingFrames = await reencodeFramesToSize(sampled, pass.size, pass.quality, passDurationMs);
+      workingSize = pass.size;
       finalMuxed = muxAnimatedWebp(workingFrames, packMeta, workingSize, { enforceAnimCap: false });
+      onProgress?.(Math.min(95, 72 + pIdx * 5));
     }
 
     if (finalMuxed.byteLength > MAX_ANIMATED_WEBP_BYTES) {
-      finalMuxed = fitAnimatedFramesWithinLimit(workingFrames, packMeta, workingSize, MAX_ANIMATED_WEBP_BYTES);
+      finalMuxed = trimTailFramesWithinLimit(workingFrames, packMeta, workingSize, MAX_ANIMATED_WEBP_BYTES);
     } else {
       validateWaWebpBinary(finalMuxed, { expectAnimated: true });
     }
@@ -739,7 +785,7 @@ export async function buildWaWebpStickerBlob({
     onProgress?.(100);
     return new Blob([finalMuxed], { type: 'image/webp' });
   } finally {
-    baseFrames = [];
+    masterFrames = [];
     try {
       canvas.width = 0;
       canvas.height = 0;
@@ -1232,7 +1278,7 @@ export async function buildStickerSendPayload({ item, blueprint, onProgress }) {
       buildWaWebpStickerBlob({
         sourceMedia: mediaEl,
         isAnimated: willAnimate,
-        durationSec: isVideo ? Math.min(8, videoClipEnd - videoClipStart) : Math.min(8, durationSec),
+        durationSec: isVideo ? Math.min(MAX_VIDEO_CLIP_SEC, videoClipEnd - videoClipStart) : Math.min(8, durationSec),
         renderOptions,
         packMeta,
         onProgress: (p) => onProgress?.(Math.min(72, Math.round(p * 0.72)))

@@ -68,7 +68,9 @@ const MAX_VISUAL_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_FILE_BYTES = 15 * 1024 * 1024;
 const RECOMMENDED_FULL_SEC = 8;
 const MAX_CLIP_DURATION_SEC = 8;
-const BATCH_DELAY_MS = 1400;
+const DEFAULT_VIDEO_CLIP_SEC = 3.5;
+const MAX_VIDEO_CLIP_SEC = 6;
+const BATCH_DELAY_MS = 1300;
 
 function formatTimeSec(sec = 0) {
   const safe = Math.max(0, parseDecimalSafe(sec, 0));
@@ -91,6 +93,7 @@ function DecimalSecInput({ value, onCommit, ariaLabel }) {
     <input
       type="text"
       inputMode="decimal"
+      size={4}
       aria-label={ariaLabel}
       value={focused ? draft : String(value ?? 0)}
       onFocus={() => {
@@ -112,7 +115,7 @@ function DecimalSecInput({ value, onCommit, ariaLabel }) {
         onCommit?.(parsed);
         setDraft(String(parsed));
       }}
-      className="flex-1 min-w-0 bg-white border border-black px-2 py-1.5 font-mono font-bold text-center"
+      className="w-full min-w-0 max-w-full box-border bg-white border border-black px-2 py-1.5 font-mono font-bold text-xs text-center"
     />
   );
 }
@@ -162,7 +165,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   const [isComposingStage1, setIsComposingStage1] = useState(false);
 
   // Mode B: daftar draft multi video untuk dicek & diatur sebelum masuk antrean atau dikirim
-  const [multiMaxCapSec, setMultiMaxCapSec] = useState(8);
+  const [multiMaxCapSec, setMultiMaxCapSec] = useState(DEFAULT_VIDEO_CLIP_SEC);
   const [isImportingMulti, setIsImportingMulti] = useState(false);
   const [multiDraftItems, setMultiDraftItems] = useState([]);
   const [activeDraftPreviewId, setActiveDraftPreviewId] = useState(null);
@@ -522,7 +525,11 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       setVisualFileObj(file);
       setIsVideoSource(loadedVideo);
       setVideoStartSec(0);
-      setVideoEndSec(loadedVideo && vidDur > 0 ? Number(Math.min(MAX_CLIP_DURATION_SEC, vidDur).toFixed(1)) : 8);
+      setVideoEndSec(
+        loadedVideo && vidDur > 0
+          ? Number(Math.min(DEFAULT_VIDEO_CLIP_SEC, vidDur).toFixed(1))
+          : DEFAULT_VIDEO_CLIP_SEC
+      );
       setVisualFileMeta({
         name: file.name,
         kind: loadedVideo ? 'video' : 'image',
@@ -541,23 +548,23 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   };
 
   const updateSafeVideoStart = (nextStart) => {
-    const total = Number(visualFileMeta?.duration) || 8;
+    const total = Number(visualFileMeta?.duration) || MAX_VIDEO_CLIP_SEC;
     const parsed = parseDecimalSafe(nextStart, 0);
     const s = Number(Math.max(0, Math.min(Math.max(0, total - 0.5), parsed)).toFixed(1));
-    let e = parseDecimalSafe(videoEndSec, Math.min(total, s + 5));
+    let e = parseDecimalSafe(videoEndSec, Math.min(total, s + DEFAULT_VIDEO_CLIP_SEC));
     if (e - s < 0.5) e = Number(Math.min(total, s + 0.5).toFixed(1));
-    if (e - s > MAX_CLIP_DURATION_SEC) e = Number(Math.min(total, s + MAX_CLIP_DURATION_SEC).toFixed(1));
+    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(total, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
     setVideoStartSec(s);
     setVideoEndSec(e);
   };
 
   const updateSafeVideoEnd = (nextEnd) => {
-    const total = Number(visualFileMeta?.duration) || 8;
+    const total = Number(visualFileMeta?.duration) || MAX_VIDEO_CLIP_SEC;
     const parsed = parseDecimalSafe(nextEnd, total);
     const e = Number(Math.max(0.5, Math.min(total, parsed)).toFixed(1));
     let s = parseDecimalSafe(videoStartSec, 0);
     if (e - s < 0.5) s = Number(Math.max(0, e - 0.5).toFixed(1));
-    if (e - s > MAX_CLIP_DURATION_SEC) s = Number(Math.max(0, e - MAX_CLIP_DURATION_SEC).toFixed(1));
+    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
     setVideoStartSec(s);
     setVideoEndSec(e);
   };
@@ -935,7 +942,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
           audioStatus = 'missing';
         }
 
-        const capSec = Math.min(MAX_CLIP_DURATION_SEC, Number(multiMaxCapSec) || 8);
+        const capSec = Math.min(MAX_VIDEO_CLIP_SEC, Number(multiMaxCapSec) || DEFAULT_VIDEO_CLIP_SEC);
         const vClipEnd = Number(Math.max(0.5, Math.min(meta.duration, capSec)).toFixed(1));
         const aTotal = decodedAudio ? decodedAudio.duration : meta.duration;
         const aClipEnd = Number(Math.max(0.2, Math.min(aTotal, capSec)).toFixed(1));
@@ -1060,7 +1067,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     try {
       const decoded = await decodeMediaToAudioBuffer(file);
       const peaks = extractWaveformPeaks(decoded, 64);
-      const capSec = Math.min(MAX_CLIP_DURATION_SEC, Number(multiMaxCapSec) || 8);
+      const capSec = Math.min(MAX_VIDEO_CLIP_SEC, Number(multiMaxCapSec) || DEFAULT_VIDEO_CLIP_SEC);
       const nextEnd = Number(Math.max(0.2, Math.min(decoded.duration, capSec)).toFixed(1));
       setMultiDraftItems((prev) =>
         prev.map((it) =>
@@ -1636,7 +1643,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
           {inputMode === 'single' ? (
             <>
               {/* MODE A — LANGKAH 1: VISUAL STIKER (FOTO ATAU VIDEO) */}
-              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0">
+              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0 max-w-full overflow-hidden">
                 <div className="flex items-start justify-between gap-2 pb-2 border-b-2 border-black flex-wrap">
                   <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     <span className="px-2 py-0.5 bg-yellow-300 border border-black font-black text-[10px] uppercase whitespace-nowrap shrink-0">
@@ -1695,65 +1702,69 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                 )}
 
                 {isVideoSource && visualFileMeta?.duration > 0 && (
-                  <div className="p-2.5 bg-yellow-50 border-2 border-black space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="p-2.5 bg-yellow-50 border-2 border-black space-y-2 text-xs min-w-0 max-w-full overflow-hidden">
+                    <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
                       <span className="font-black text-[11px] uppercase text-black">
-                        Potong Durasi Video (Maks 8 Detik)
+                        Potong Durasi Video (Maks 6 Detik • Default 3.5s)
                       </span>
-                      <span className="px-2 py-0.5 bg-white border border-black font-mono font-bold text-[10px]">
+                      <span className="px-2 py-0.5 bg-white border border-black font-mono font-bold text-[10px] shrink-0">
                         Klip: {Math.max(0.5, videoEndSec - videoStartSec).toFixed(1)}s / {Number(visualFileMeta.duration).toFixed(1)}s
                       </span>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div className="p-2 bg-white border border-black space-y-1">
-                        <div className="flex items-center justify-between font-black text-[11px]">
-                          <span>Mulai Video:</span>
-                          <span className="font-mono text-emerald-700">{formatTimeSec(videoStartSec)}</span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                      <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex items-center justify-between font-black text-[11px] gap-1 min-w-0">
+                          <span className="truncate">Mulai Video:</span>
+                          <span className="font-mono text-emerald-700 shrink-0">{formatTimeSec(videoStartSec)}</span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
                             onClick={() => updateSafeVideoStart(videoStartSec - 0.5)}
-                            className="px-2 py-1 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2 py-1.5 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             -0.5s
                           </button>
-                          <DecimalSecInput
-                            ariaLabel="Detik mulai video"
-                            value={videoStartSec}
-                            onCommit={updateSafeVideoStart}
-                          />
+                          <div className="flex-1 min-w-0">
+                            <DecimalSecInput
+                              ariaLabel="Detik mulai video"
+                              value={videoStartSec}
+                              onCommit={updateSafeVideoStart}
+                            />
+                          </div>
                           <button
                             type="button"
                             onClick={() => updateSafeVideoStart(videoStartSec + 0.5)}
-                            className="px-2 py-1 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2 py-1.5 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             +0.5s
                           </button>
                         </div>
                       </div>
-                      <div className="p-2 bg-white border border-black space-y-1">
-                        <div className="flex items-center justify-between font-black text-[11px]">
-                          <span>Selesai Video:</span>
-                          <span className="font-mono text-emerald-700">{formatTimeSec(videoEndSec)}</span>
+                      <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex items-center justify-between font-black text-[11px] gap-1 min-w-0">
+                          <span className="truncate">Selesai Video:</span>
+                          <span className="font-mono text-emerald-700 shrink-0">{formatTimeSec(videoEndSec)}</span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
                             onClick={() => updateSafeVideoEnd(videoEndSec - 0.5)}
-                            className="px-2 py-1 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2 py-1.5 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             -0.5s
                           </button>
-                          <DecimalSecInput
-                            ariaLabel="Detik selesai video"
-                            value={videoEndSec}
-                            onCommit={updateSafeVideoEnd}
-                          />
+                          <div className="flex-1 min-w-0">
+                            <DecimalSecInput
+                              ariaLabel="Detik selesai video"
+                              value={videoEndSec}
+                              onCommit={updateSafeVideoEnd}
+                            />
+                          </div>
                           <button
                             type="button"
                             onClick={() => updateSafeVideoEnd(videoEndSec + 0.5)}
-                            className="px-2 py-1 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2 py-1.5 bg-neutral-100 hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             +0.5s
                           </button>
@@ -1896,7 +1907,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
               </section>
 
               {/* MODE A — LANGKAH 2: SUARA STIKER (FILE AUDIO) */}
-              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0">
+              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0 max-w-full overflow-hidden">
                 <div className="flex items-start justify-between gap-2 pb-2 border-b-2 border-black flex-wrap">
                   <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     <span className="px-2 py-0.5 bg-cyan-300 border border-black font-black text-[10px] uppercase whitespace-nowrap shrink-0">
@@ -2017,57 +2028,61 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
 
                 {audioBuffer && (
                   <div className="space-y-3 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="p-2 bg-neutral-50 border border-black space-y-1">
-                        <div className="flex items-center justify-between font-black text-[11px]">
-                          <span>Mulai:</span>
-                          <span className="font-mono text-emerald-700">{formatTimeSec(effectiveBounds.start)}</span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+                      <div className="p-2 bg-neutral-50 border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex items-center justify-between font-black text-[11px] gap-1 min-w-0">
+                          <span className="truncate">Mulai:</span>
+                          <span className="font-mono text-emerald-700 shrink-0">{formatTimeSec(effectiveBounds.start)}</span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
                             onClick={() => updateSafeStart(effectiveBounds.start - 0.5)}
-                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             -0.5s
                           </button>
-                          <DecimalSecInput
-                            ariaLabel="Detik mulai sound"
-                            value={effectiveBounds.start}
-                            onCommit={updateSafeStart}
-                          />
+                          <div className="flex-1 min-w-0">
+                            <DecimalSecInput
+                              ariaLabel="Detik mulai sound"
+                              value={effectiveBounds.start}
+                              onCommit={updateSafeStart}
+                            />
+                          </div>
                           <button
                             type="button"
                             onClick={() => updateSafeStart(effectiveBounds.start + 0.5)}
-                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             +0.5s
                           </button>
                         </div>
                       </div>
 
-                      <div className="p-2 bg-neutral-50 border border-black space-y-1">
-                        <div className="flex items-center justify-between font-black text-[11px]">
-                          <span>Selesai:</span>
-                          <span className="font-mono text-emerald-700">{formatTimeSec(effectiveBounds.end)}</span>
+                      <div className="p-2 bg-neutral-50 border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex items-center justify-between font-black text-[11px] gap-1 min-w-0">
+                          <span className="truncate">Selesai:</span>
+                          <span className="font-mono text-emerald-700 shrink-0">{formatTimeSec(effectiveBounds.end)}</span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
                             onClick={() => updateSafeEnd(effectiveBounds.end - 0.5)}
-                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             -0.5s
                           </button>
-                          <DecimalSecInput
-                            ariaLabel="Detik selesai sound"
-                            value={effectiveBounds.end}
-                            onCommit={updateSafeEnd}
-                          />
+                          <div className="flex-1 min-w-0">
+                            <DecimalSecInput
+                              ariaLabel="Detik selesai sound"
+                              value={effectiveBounds.end}
+                              onCommit={updateSafeEnd}
+                            />
+                          </div>
                           <button
                             type="button"
                             onClick={() => updateSafeEnd(effectiveBounds.end + 0.5)}
-                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer"
+                            className="px-2.5 py-1.5 bg-white hover:bg-neutral-200 border border-black font-mono font-black text-[11px] cursor-pointer shrink-0"
                           >
                             +0.5s
                           </button>
@@ -2186,7 +2201,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                         className="w-full py-3 px-4 bg-yellow-300 hover:bg-yellow-400 disabled:opacity-45 text-black border-2 border-black shadow-[3px_3px_0px_#000] active:translate-x-0.5 active:translate-y-0.5 font-black text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer min-h-[46px]"
                       >
                         {isComposingStage1 ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Plus className="w-4 h-4 stroke-[2.5] shrink-0" />}
-                        <span>+ Ke Antrean</span>
+                        <span>Ke Antrean</span>
                       </button>
 
                       <button
@@ -2206,8 +2221,8 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
             </>
           ) : (
             /* Mode B: Multi Video dengan cek pratinjau visual + audio sebelum masuk antrean/kirim */
-            <div className="space-y-4 min-w-0">
-              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-5 space-y-4 min-w-0">
+            <div className="space-y-4 min-w-0 max-w-full">
+              <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-5 space-y-4 min-w-0 max-w-full overflow-hidden">
                 <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-black flex-wrap">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="px-2 py-0.5 bg-cyan-300 border border-black font-black text-[10px] uppercase whitespace-nowrap shrink-0">
@@ -2310,15 +2325,16 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                     </div>
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <label className="font-black uppercase text-[10px] text-neutral-700 block">Batas Potong Default:</label>
                     <select
                       value={multiMaxCapSec}
                       onChange={(e) => setMultiMaxCapSec(Number(e.target.value))}
-                      className="w-full bg-white border-2 border-black p-2 font-bold text-xs cursor-pointer min-h-[38px]"
+                      className="w-full min-w-0 max-w-full bg-white border-2 border-black p-2 font-bold text-xs cursor-pointer min-h-[38px]"
                     >
+                      <option value={3.5}>Maksimal 3.5 detik (Halus &amp; Tajam • Disarankan)</option>
                       <option value={5}>Maksimal 5 detik</option>
-                      <option value={8}>Maksimal 8 detik (Disarankan)</option>
+                      <option value={6}>Maksimal 6 detik</option>
                     </select>
                   </div>
 
@@ -2350,7 +2366,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
               {multiDraftItems.length > 0 && (() => {
                 const activeDraftItem = multiDraftItems.find((it) => it.id === activeDraftPreviewId) || null;
                 return (
-                  <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0">
+                  <section className="bg-white border-2 border-black shadow-[4px_4px_0px_#000] p-3.5 sm:p-4 space-y-3.5 min-w-0 max-w-full overflow-hidden">
                     <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-black flex-wrap">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="px-2 py-0.5 bg-emerald-300 border border-black font-black text-[10px] uppercase shrink-0">
@@ -2422,7 +2438,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                         const hasAudio = Boolean(draft.audioBuffer || draft.audioFile);
 
                         return (
-                          <div key={draft.id} className="border-2 border-black bg-neutral-50 p-3 space-y-2.5 min-w-0">
+                          <div key={draft.id} className="border-2 border-black bg-neutral-50 p-3 space-y-2.5 min-w-0 max-w-full overflow-hidden">
                             <div className="flex items-start gap-2.5 min-w-0">
                               <button
                                 type="button"
@@ -2530,70 +2546,70 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                             )}
 
                             {/* Kontrol Atur Durasi Video, Durasi Audio, Framing & Teks */}
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-                              <div className="p-1.5 bg-white border border-black space-y-1">
-                                <span className="font-black text-[10px] uppercase block text-neutral-700">Mulai Video (s)</span>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px] min-w-0 w-full">
+                              <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                                <span className="font-black text-[10px] uppercase block text-neutral-700 truncate">Mulai Video (s)</span>
                                 <DecimalSecInput
                                   ariaLabel={`Mulai video ${draft.title}`}
                                   value={draft.videoStartSec ?? 0}
                                   onCommit={(val) => {
                                     const s = Number(Math.max(0, Math.min(Math.max(0, vMax - 0.5), parseDecimalSafe(val, 0))).toFixed(1));
-                                    let e = Number(draft.videoEndSec ?? Math.min(vMax, s + 5));
+                                    let e = Number(draft.videoEndSec ?? Math.min(vMax, s + DEFAULT_VIDEO_CLIP_SEC));
                                     if (e - s < 0.5) e = Number(Math.min(vMax, s + 0.5).toFixed(1));
-                                    if (e - s > MAX_CLIP_DURATION_SEC) e = Number(Math.min(vMax, s + MAX_CLIP_DURATION_SEC).toFixed(1));
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(vMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
                                     handleUpdateDraftItem(draft.id, { videoStartSec: s, videoEndSec: e });
                                   }}
                                 />
                               </div>
 
-                              <div className="p-1.5 bg-white border border-black space-y-1">
-                                <span className="font-black text-[10px] uppercase block text-neutral-700">Selesai Video (s)</span>
+                              <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                                <span className="font-black text-[10px] uppercase block text-neutral-700 truncate">Selesai Video (s)</span>
                                 <DecimalSecInput
                                   ariaLabel={`Selesai video ${draft.title}`}
-                                  value={draft.videoEndSec ?? Math.min(vMax, 8)}
+                                  value={draft.videoEndSec ?? Math.min(vMax, DEFAULT_VIDEO_CLIP_SEC)}
                                   onCommit={(val) => {
                                     const e = Number(Math.max(0.5, Math.min(vMax, parseDecimalSafe(val, vMax))).toFixed(1));
                                     let s = Number(draft.videoStartSec ?? 0);
                                     if (e - s < 0.5) s = Number(Math.max(0, e - 0.5).toFixed(1));
-                                    if (e - s > MAX_CLIP_DURATION_SEC) s = Number(Math.max(0, e - MAX_CLIP_DURATION_SEC).toFixed(1));
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
                                     handleUpdateDraftItem(draft.id, { videoStartSec: s, videoEndSec: e });
                                   }}
                                 />
                               </div>
 
-                              <div className="p-1.5 bg-white border border-black space-y-1">
-                                <span className="font-black text-[10px] uppercase block text-neutral-700">Mulai Audio (s)</span>
+                              <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                                <span className="font-black text-[10px] uppercase block text-neutral-700 truncate">Mulai Audio (s)</span>
                                 <DecimalSecInput
                                   ariaLabel={`Mulai audio ${draft.title}`}
                                   value={draft.startSec ?? 0}
                                   onCommit={(val) => {
                                     const s = Number(Math.max(0, Math.min(Math.max(0, aMax - 0.2), parseDecimalSafe(val, 0))).toFixed(1));
-                                    let e = Number(draft.endSec ?? Math.min(aMax, s + 5));
+                                    let e = Number(draft.endSec ?? Math.min(aMax, s + DEFAULT_VIDEO_CLIP_SEC));
                                     if (e - s < 0.2) e = Number(Math.min(aMax, s + 0.5).toFixed(1));
-                                    if (e - s > MAX_CLIP_DURATION_SEC) e = Number(Math.min(aMax, s + MAX_CLIP_DURATION_SEC).toFixed(1));
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) e = Number(Math.min(aMax, s + MAX_VIDEO_CLIP_SEC).toFixed(1));
                                     handleUpdateDraftItem(draft.id, { startSec: s, endSec: e });
                                   }}
                                 />
                               </div>
 
-                              <div className="p-1.5 bg-white border border-black space-y-1">
-                                <span className="font-black text-[10px] uppercase block text-neutral-700">Selesai Audio (s)</span>
+                              <div className="p-2 bg-white border border-black space-y-1 min-w-0 max-w-full overflow-hidden">
+                                <span className="font-black text-[10px] uppercase block text-neutral-700 truncate">Selesai Audio (s)</span>
                                 <DecimalSecInput
                                   ariaLabel={`Selesai audio ${draft.title}`}
-                                  value={draft.endSec ?? Math.min(aMax, 8)}
+                                  value={draft.endSec ?? Math.min(aMax, DEFAULT_VIDEO_CLIP_SEC)}
                                   onCommit={(val) => {
                                     const e = Number(Math.max(0.2, Math.min(aMax, parseDecimalSafe(val, aMax))).toFixed(1));
                                     let s = Number(draft.startSec ?? 0);
                                     if (e - s < 0.2) s = Number(Math.max(0, e - 0.5).toFixed(1));
-                                    if (e - s > MAX_CLIP_DURATION_SEC) s = Number(Math.max(0, e - MAX_CLIP_DURATION_SEC).toFixed(1));
+                                    if (e - s > MAX_VIDEO_CLIP_SEC) s = Number(Math.max(0, e - MAX_VIDEO_CLIP_SEC).toFixed(1));
                                     handleUpdateDraftItem(draft.id, { startSec: s, endSec: e });
                                   }}
                                 />
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs items-end">
-                              <div className="sm:col-span-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs items-end min-w-0">
+                              <div className="sm:col-span-2 min-w-0">
                                 <label className="font-black text-[10px] uppercase text-neutral-700 block mb-0.5">
                                   Teks Meme (Opsional):
                                 </label>
@@ -2603,17 +2619,17 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                                   value={draft.stickerText || ''}
                                   onChange={(e) => handleUpdateDraftItem(draft.id, { stickerText: e.target.value })}
                                   placeholder="Kosongkan jika tanpa teks"
-                                  className="w-full border border-black px-2 py-1.5 font-bold text-xs bg-white"
+                                  className="w-full min-w-0 max-w-full box-border border border-black px-2 py-1.5 font-bold text-xs bg-white"
                                 />
                               </div>
-                              <div>
+                              <div className="min-w-0">
                                 <label className="font-black text-[10px] uppercase text-neutral-700 block mb-0.5">
                                   Framing 1:1:
                                 </label>
                                 <select
                                   value={draft.cropMode || 'cover'}
                                   onChange={(e) => handleUpdateDraftItem(draft.id, { cropMode: e.target.value })}
-                                  className="w-full border border-black px-2 py-1.5 font-bold text-xs bg-white cursor-pointer"
+                                  className="w-full min-w-0 max-w-full border border-black px-2 py-1.5 font-bold text-xs bg-white cursor-pointer"
                                 >
                                   <option value="cover">Crop Penuh</option>
                                   <option value="contain">Pas (Fit)</option>
@@ -2666,7 +2682,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                   >
                     <Plus className="w-4 h-4 stroke-[2.5] shrink-0" />
                     <span>
-                      {multiDraftItems.length > 0 ? `+ Ke Antrean (${multiDraftItems.length})` : '+ Ke Antrean'}
+                      {multiDraftItems.length > 0 ? `Ke Antrean (${multiDraftItems.length})` : 'Ke Antrean'}
                     </span>
                   </button>
 
