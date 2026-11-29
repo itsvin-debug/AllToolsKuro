@@ -2,12 +2,13 @@ import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4ArrayBufferTarget } from 'mp
 import {
   decodeMediaToAudioBuffer,
   renderTrimmedAudioBuffer,
-  encodeTrimmedAudio
+  encodeTrimmedAudio,
+  MAX_AUDIO_OGG_BYTES
 } from './audioTrimmerEngine.js';
 
 const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
-export const MAX_VIDEO_CLIP_SEC = 6;
+export const MAX_VIDEO_CLIP_SEC = 30;
 export const VIDEO_COMPRESS_PASSES = [
   { size: 352, fps: 15, quality: 0.62 },
   { size: 320, fps: 14, quality: 0.54 },
@@ -15,9 +16,9 @@ export const VIDEO_COMPRESS_PASSES = [
   { size: 256, fps: 12, quality: 0.38 }
 ];
 
-// Profil Smooth-First: utamakan gerak mulus 10-15 fps + scaling tajam sambil tetap <= 470 KB
+// Profil Smooth-First untuk <=6s (tidak diturunkan), plus profil adaptif 6-30s tetap <= 470 KB
 export function selectVideoCompressPasses(clipDur) {
-  const safeDur = Math.max(0.5, Math.min(8, Number(clipDur) || 3));
+  const safeDur = Math.max(0.5, Math.min(MAX_VIDEO_CLIP_SEC, Number(clipDur) || 3));
   if (safeDur <= 3.5) {
     return [
       { size: 352, fps: 15, quality: 0.62 },
@@ -26,18 +27,32 @@ export function selectVideoCompressPasses(clipDur) {
       { size: 256, fps: 12, quality: 0.38 }
     ];
   }
+  if (safeDur <= 6.0) {
+    return [
+      { size: 304, fps: 12, quality: 0.50 },
+      { size: 272, fps: 12, quality: 0.44 },
+      { size: 256, fps: 11, quality: 0.38 },
+      { size: 240, fps: 10, quality: 0.34 }
+    ];
+  }
+  if (safeDur <= 15.0) {
+    return [
+      { size: 240, fps: 8, quality: 0.42 },
+      { size: 208, fps: 7, quality: 0.34 },
+      { size: 192, fps: 6, quality: 0.28 }
+    ];
+  }
   return [
-    { size: 304, fps: 12, quality: 0.50 },
-    { size: 272, fps: 12, quality: 0.44 },
-    { size: 256, fps: 11, quality: 0.38 },
-    { size: 240, fps: 10, quality: 0.34 }
+    { size: 192, fps: 5, quality: 0.34 },
+    { size: 176, fps: 4, quality: 0.28 },
+    { size: 160, fps: 3, quality: 0.24 }
   ];
 }
 
 export function computePassFramePlan(clipDur, pass) {
   const safeDur = Math.max(0.5, Number(clipDur) || 3);
-  const fps = Math.max(10, Number(pass?.fps) || 12);
-  const targetFrames = Math.max(2, Math.min(72, Math.round(safeDur * fps)));
+  const fps = Math.max(2, Number(pass?.fps) || 8);
+  const targetFrames = Math.max(2, Math.min(180, Math.round(safeDur * fps)));
   const durationMs = Math.max(50, Math.round(1000 / fps));
   const stepSec = 1 / fps;
   return { targetFrames, durationMs, stepSec, fps };
@@ -715,9 +730,9 @@ async function captureSmoothVideoFrames(
   if (!supportsRVFC) return null;
 
   const clipDur = Math.max(0.5, endSec - startSec);
-  const safeFps = Math.max(10, Number(targetFps) || 12);
+  const safeFps = Math.max(2, Number(targetFps) || 8);
   const stepSec = 1 / safeFps;
-  const maxFrames = Math.max(2, Math.min(72, Math.round(clipDur * safeFps)));
+  const maxFrames = Math.max(2, Math.min(180, Math.round(clipDur * safeFps)));
 
   const capCanvas = document.createElement('canvas');
   capCanvas.width = canvasSize;
@@ -752,7 +767,7 @@ async function captureSmoothVideoFrames(
     await seekVideoFast(video, startSec);
 
     try {
-      video.playbackRate = clipDur > 3.5 ? 1.5 : 1.0;
+      video.playbackRate = clipDur > 6 ? 2.0 : clipDur > 3.5 ? 1.5 : 1.0;
     } catch {
       video.playbackRate = 1.0;
     }
@@ -793,7 +808,7 @@ async function captureSmoothVideoFrames(
 
       timeoutId = setTimeout(() => {
         finish(capturedEntries.length >= 2 ? null : new Error('rVFC timeout'));
-      }, Math.ceil(clipDur * 2000 + 4000));
+      }, Math.ceil(clipDur * 2000 + 8000));
 
       const onFrame = (_now, metadata) => {
         if (finished) return;
@@ -1640,8 +1655,8 @@ export async function buildStickerSendPayload({ item, blueprint, reusableMediaEl
             fadeSmooth: item.fadeSmooth !== false
           });
           const enc = await encodeTrimmedAudio(trimmedAudio);
-          if (!enc?.blob || enc.blob.size <= 100 || enc.blob.size > 1024 * 1024) {
-            throw new Error('Gagal mengodekan trek suara stiker.');
+          if (!enc?.blob || enc.blob.size <= 100 || enc.blob.size > MAX_AUDIO_OGG_BYTES) {
+            throw new Error('Gagal mengodekan trek suara atau ukuran audio melebihi batas aman 1.35 MB.');
           }
           return enc;
         })()

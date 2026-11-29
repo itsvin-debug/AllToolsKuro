@@ -256,34 +256,32 @@ export default function StickerQueueList({
                           type="number"
                           step="0.5"
                           min="0"
-                          max={Math.max(0, (Number(item.totalDuration) || 8) - 0.5).toFixed(1)}
+                          max={Math.max(0, (Number(item.totalDuration) || 30) - 0.5).toFixed(1)}
                           value={Number(item.startSec ?? 0)}
                           onChange={(e) => {
-                            const maxD = Math.max(0.5, Number(item.totalDuration) || 6);
-                            const maxRange = 6;
+                            const maxD = Math.max(0.5, Number(item.totalDuration) || 30);
                             const nextStart = Math.max(0, Math.min(maxD - 0.5, Number(e.target.value) || 0));
-                            let nextEnd = Number(item.endSec ?? Math.min(maxD, nextStart + 3.5));
+                            let nextEnd = Number(item.endSec ?? maxD);
                             if (nextEnd - nextStart < 0.5) nextEnd = Math.min(maxD, nextStart + 0.5);
-                            let wasClamped = false;
-                            if (nextEnd - nextStart > maxRange) {
-                              nextEnd = Math.min(maxD, nextStart + maxRange);
-                              wasClamped = true;
-                            }
-                            const warnMsg = wasClamped
-                              ? 'Durasi maksimal stiker adalah 6 detik. Nilai otomatis disesuaikan ke 6 detik.'
-                              : '';
-                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
-                            if (wasClamped) onNotify?.(warnMsg, 'error');
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
                               status: 'ready',
                               error: null
                             };
+                            let warnMsg = '';
                             if (item.sourceKind === 'multi-video') {
-                              patch.videoStartSec = patch.startSec;
-                              patch.videoEndSec = patch.endSec;
+                              const vMaxD = Math.max(0.5, Number(item.videoDuration) || maxD);
+                              let vEnd = Math.min(vMaxD, patch.endSec);
+                              if (vEnd - patch.startSec > 30) {
+                                vEnd = Math.min(vMaxD, patch.startSec + 30);
+                                warnMsg = 'Durasi maksimal visual video adalah 30 detik agar kualitas stiker tetap terjaga.';
+                                onNotify?.(warnMsg, 'error');
+                              }
+                              patch.videoStartSec = Number(Math.min(Math.max(0, vMaxD - 0.5), patch.startSec).toFixed(1));
+                              patch.videoEndSec = Number(Math.max(patch.videoStartSec + 0.5, vEnd).toFixed(1));
                             }
+                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
                             onUpdateItem?.(item.id, patch);
                           }}
                           className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white box-border"
@@ -297,36 +295,33 @@ export default function StickerQueueList({
                           type="number"
                           step="0.5"
                           min="0.5"
-                          max={Math.max(1, Number(item.totalDuration) || 6).toFixed(1)}
+                          max={Math.max(1, Number(item.totalDuration) || 30).toFixed(1)}
                           value={Number(item.endSec ?? 3.5)}
                           onChange={(e) => {
-                            const maxD = Math.max(0.5, Number(item.totalDuration) || 6);
-                            const maxRange = 6;
+                            const maxD = Math.max(0.5, Number(item.totalDuration) || 30);
                             const curStart = Number(item.startSec ?? 0);
-                            const rawEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || 3.5));
+                            const nextEnd = Math.max(0.5, Math.min(maxD, Number(e.target.value) || maxD));
                             let nextStart = curStart;
-                            let nextEnd = rawEnd;
                             if (nextEnd - nextStart < 0.5) nextStart = Math.max(0, nextEnd - 0.5);
-                            let wasClamped = false;
-                            if (nextEnd - nextStart > maxRange) {
-                              nextEnd = Math.min(maxD, nextStart + maxRange);
-                              wasClamped = true;
-                            }
-                            const warnMsg = wasClamped
-                              ? 'Durasi maksimal stiker adalah 6 detik. Nilai otomatis disesuaikan ke 6 detik.'
-                              : '';
-                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
-                            if (wasClamped) onNotify?.(warnMsg, 'error');
                             const patch = {
                               startSec: Number(nextStart.toFixed(1)),
                               endSec: Number(nextEnd.toFixed(1)),
                               status: 'ready',
                               error: null
                             };
+                            let warnMsg = '';
                             if (item.sourceKind === 'multi-video') {
-                              patch.videoStartSec = patch.startSec;
-                              patch.videoEndSec = patch.endSec;
+                              const vMaxD = Math.max(0.5, Number(item.videoDuration) || maxD);
+                              let vEnd = Math.min(vMaxD, patch.endSec);
+                              if (vEnd - patch.startSec > 30) {
+                                vEnd = Math.min(vMaxD, patch.startSec + 30);
+                                warnMsg = 'Durasi maksimal visual video adalah 30 detik agar kualitas stiker tetap terjaga.';
+                                onNotify?.(warnMsg, 'error');
+                              }
+                              patch.videoStartSec = Number(Math.min(Math.max(0, vMaxD - 0.5), patch.startSec).toFixed(1));
+                              patch.videoEndSec = Number(Math.max(patch.videoStartSec + 0.5, vEnd).toFixed(1));
                             }
+                            setClampWarnById((prev) => ({ ...prev, [item.id]: warnMsg }));
                             onUpdateItem?.(item.id, patch);
                           }}
                           className="w-full min-w-0 max-w-full border border-black px-2 py-1 font-mono font-bold text-xs bg-white box-border"

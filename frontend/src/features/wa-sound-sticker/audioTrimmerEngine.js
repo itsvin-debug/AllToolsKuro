@@ -1,5 +1,16 @@
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4ArrayBufferTarget } from 'mp4-muxer';
 
+export const MAX_AUDIO_OGG_BYTES = 1350 * 1024;
+
+// Pilih bitrate Opus adaptif agar audio berdurasi panjang tetap jernih namun aman < 1.35 MB
+export function selectAdaptiveOpusBitrate(clipDur) {
+  const safeDur = Math.max(0.5, Number(clipDur) || 1);
+  if (safeDur <= 30) return 96000;
+  if (safeDur <= 90) return 64000;
+  if (safeDur <= 180) return 48000;
+  return 32000;
+}
+
 export function parseDecimalSafe(val, fallback = 0) {
   if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
   if (val === null || val === undefined) return fallback;
@@ -187,7 +198,7 @@ export async function renderTrimmedAudioBuffer(
   const clipDur = safeEnd - safeStart;
 
   const targetRate = 48000;
-  const targetChannels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
+  const targetChannels = clipDur > 180 ? 1 : Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
   const frameCount = Math.max(1, Math.round(clipDur * targetRate));
   const gainVal = Math.max(0.5, Math.min(1.5, Number(volume) || 1.0));
 
@@ -656,18 +667,19 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
     source.loop = false;
     source.connect(dest);
 
+    const clipDurSec = Math.max(0.1, Number(trimmedBuffer.duration) || 0.5);
+    const adaptiveBitrate = selectAdaptiveOpusBitrate(clipDurSec);
+
     const chunks = [];
     let recorder;
     try {
       recorder = new MediaRecorder(dest.stream, {
         mimeType,
-        audioBitsPerSecond: 96000
+        audioBitsPerSecond: adaptiveBitrate
       });
     } catch {
       recorder = new MediaRecorder(dest.stream, { mimeType });
     }
-
-    const clipDurSec = Math.max(0.1, Number(trimmedBuffer.duration) || 0.5);
 
     return await new Promise((resolve, reject) => {
       recorder.ondataavailable = (ev) => {
@@ -695,12 +707,12 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
         }, 80);
       };
 
-      // Rekam satu kontainer WebM utuh (tanpa timeslice kecil) agar tidak terpecah saat di-remux
+      // Rekam satu kontainer WebM utuh (tanpa timeslice kecil) + timeout dinamis sesuai panjang audio
       recorder.start();
       source.start(0, 0, clipDurSec);
       safetyTimer = setTimeout(() => {
         if (recorder.state === 'recording') recorder.stop();
-      }, Math.ceil(clipDurSec * 1000 + 850));
+      }, Math.ceil(clipDurSec * 1000 + 8000));
     });
   } finally {
     if (stopMarginTimer) clearTimeout(stopMarginTimer);
@@ -723,16 +735,28 @@ async function recordAudioBufferWithMediaRecorder(trimmedBuffer, mimeType) {
 export async function encodeTrimmedAudio(trimmedBuffer) {
   if (!trimmedBuffer) throw new Error('Audio potongan kosong.');
 
+  const assertAudioSizeWithinLimit = (byteLen) => {
+    if (byteLen > MAX_AUDIO_OGG_BYTES) {
+      throw new Error(
+        `Ukuran hasil audio (${(byteLen / 1024 / 1024).toFixed(2)} MB) melebihi batas aman 1.35 MB. Silakan perpendek durasi potongan sound.`
+      );
+    }
+  };
+
   if (
     typeof window !== 'undefined' &&
     typeof MediaRecorder !== 'undefined' &&
     typeof MediaRecorder.isTypeSupported === 'function'
   ) {
     if (MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')) {
+      let directBlob = null;
       try {
-        const directBlob = await recordAudioBufferWithMediaRecorder(trimmedBuffer, 'audio/ogg;codecs=opus');
+        directBlob = await recordAudioBufferWithMediaRecorder(trimmedBuffer, 'audio/ogg;codecs=opus');
+      } catch {}
+      if (directBlob) {
         const head = new Uint8Array(await directBlob.slice(0, 4).arrayBuffer());
         if (head[0] === 0x4f && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53) {
+          assertAudioSizeWithinLimit(directBlob.size);
           return {
             blob: new Blob([directBlob], { type: 'audio/ogg; codecs=opus' }),
             mimeType: 'audio/ogg; codecs=opus',
@@ -740,34 +764,39 @@ export async function encodeTrimmedAudio(trimmedBuffer) {
             pttCapable: true
           };
         }
-      } catch {}
+      }
     }
 
     const webmMime = ['audio/webm;codecs=opus', 'audio/webm'].find((m) =>
       MediaRecorder.isTypeSupported(m)
     );
     if (webmMime) {
+      let oggBytes = null;
       try {
         const webmBlob = await recordAudioBufferWithMediaRecorder(trimmedBuffer, webmMime);
         const webmBuf = await webmBlob.arrayBuffer();
-        const oggBytes = remuxWebmOpusToOggOpus(webmBuf);
+        oggBytes = remuxWebmOpusToOggOpus(webmBuf);
+      } catch {}
+      if (oggBytes) {
+        assertAudioSizeWithinLimit(oggBytes.byteLength);
         return {
           blob: new Blob([oggBytes], { type: 'audio/ogg; codecs=opus' }),
           mimeType: 'audio/ogg; codecs=opus',
           ext: 'ogg',
           pttCapable: true
         };
-      } catch {}
+      }
     }
   }
 
   const sampleRate = trimmedBuffer.sampleRate;
   const numberOfChannels = Math.min(2, Math.max(1, trimmedBuffer.numberOfChannels));
+  const fallbackBitrate = Math.min(96000, selectAdaptiveOpusBitrate(trimmedBuffer.duration));
 
   if (typeof window !== 'undefined' && typeof window.AudioEncoder === 'function' && typeof window.AudioData === 'function') {
     const configs = [
-      { codec: 'mp4a.40.2', sampleRate, numberOfChannels, bitrate: 96000 },
-      { codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels, bitrate: 96000 }
+      { codec: 'mp4a.40.2', sampleRate, numberOfChannels, bitrate: fallbackBitrate },
+      { codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels, bitrate: fallbackBitrate }
     ];
 
     for (const cfg of configs) {
@@ -828,6 +857,7 @@ export async function encodeTrimmedAudio(trimmedBuffer) {
         muxer.finalize();
         const blob = new Blob([target.buffer], { type: 'audio/mp4' });
         if (blob.size > 0) {
+          assertAudioSizeWithinLimit(blob.size);
           return {
             blob,
             mimeType: 'audio/mp4',
@@ -835,13 +865,15 @@ export async function encodeTrimmedAudio(trimmedBuffer) {
             pttCapable: false
           };
         }
-      } catch {
+      } catch (err) {
+        if (String(err?.message || '').includes('1.35 MB')) throw err;
         // Coba fallback berikutnya jika WebCodecs AAC ditolak oleh perangkat tertentu
       }
     }
   }
 
   const wavBlob = encodeMonoWavBlob(trimmedBuffer);
+  assertAudioSizeWithinLimit(wavBlob.size);
   return {
     blob: wavBlob,
     mimeType: 'audio/wav',

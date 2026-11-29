@@ -45,14 +45,16 @@ export default function WaSoundStickerPreview({
   const fallbackEnd = audioBuffer?.duration ? Number(audioBuffer.duration.toFixed(1)) : 0;
   const safeEndSec = parseDecimalSafe(endSec, fallbackEnd);
   const rawAudioClip = Math.max(0, Number((safeEndSec - safeStartSec).toFixed(1)));
-  const audioClipDuration = audioBuffer ? Math.max(0.2, rawAudioClip || Math.min(6, fallbackEnd || 0.2)) : 0;
+  const audioClipDuration = audioBuffer ? Math.max(0.2, rawAudioClip || fallbackEnd || 0.2) : 0;
 
   const vStart = Math.max(0, parseDecimalSafe(videoStartSec, 0));
-  const vidNaturalDur = Number.isFinite(sourceMedia?.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : 6;
+  const vidNaturalDur = Number.isFinite(sourceMedia?.duration) && sourceMedia.duration > 0 ? sourceMedia.duration : 30;
   const vEndRaw = parseDecimalSafe(videoEndSec, Math.min(vidNaturalDur, vStart + 3.5));
   const vEnd = Math.max(vStart + 0.3, Math.min(vidNaturalDur, vEndRaw || vidNaturalDur));
   const videoClipDuration = isVideoSource ? Math.max(0.5, Number((vEnd - vStart).toFixed(1))) : 0;
-  const clipDuration = isVideoSource ? Math.max(videoClipDuration, audioClipDuration) : audioClipDuration;
+  const clipDuration = audioBuffer
+    ? Math.max(videoClipDuration, audioClipDuration)
+    : videoClipDuration;
 
   const liveRangeRef = useRef({
     vStart,
@@ -218,7 +220,17 @@ export default function WaSoundStickerPreview({
           },
           onEnded: () => {
             if (!isPlayingRef.current) return;
-            startPlaybackCycle(0);
+            stopPreview();
+            elapsedRef.current = 0;
+            setElapsedSec(0);
+            const vEl = previewVideoRef.current;
+            if (isVideoSource && vEl) {
+              try {
+                vEl.currentTime = liveRangeRef.current.vStart;
+              } catch {}
+            } else {
+              drawFrame(0);
+            }
           }
         });
       }
@@ -297,7 +309,11 @@ export default function WaSoundStickerPreview({
           </h3>
         </div>
         <span className="text-[10px] font-mono font-bold px-2 py-0.5 bg-neutral-100 border border-black shrink-0">
-          {isVideoSource ? `${Math.max(0.5, vEnd - vStart).toFixed(1)}s Video` : '1:1 Foto'}
+          {isVideoSource
+            ? audioClipDuration > videoClipDuration + 0.2
+              ? `Loop ${videoClipDuration.toFixed(1)}s Video`
+              : `${videoClipDuration.toFixed(1)}s Video`
+            : '1:1 Foto'}
         </span>
       </div>
 
