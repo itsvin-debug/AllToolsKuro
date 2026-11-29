@@ -264,6 +264,8 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
 
     const sock = io(backendUrl, {
       transports: ['websocket', 'polling'],
+      auth: { deviceId: sessionId, sessionId, deviceToken },
+      query: { deviceId: sessionId },
       reconnectionAttempts: 12,
       reconnectionDelay: 1500
     });
@@ -1157,19 +1159,44 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     setMobileTab('create');
   };
 
+  const pauseActiveMediaPreviews = useCallback(() => {
+    trimPlayerRef.current?.stop();
+    draftAudioPlayerRef.current?.stop();
+    setIsTestingSound(false);
+    setPlayingDraftAudioId(null);
+    try {
+      if (typeof sourceMedia?.pause === 'function') sourceMedia.pause();
+    } catch {}
+    try {
+      if (typeof activeDraftMediaRef.current?.mediaEl?.pause === 'function') {
+        activeDraftMediaRef.current.mediaEl.pause();
+      }
+    } catch {}
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        try {
+          if (typeof el.pause === 'function') el.pause();
+        } catch {}
+      });
+    }
+  }, [sourceMedia]);
+
   // ─── KIRIM 1 ITEM (LANGSUNG / RETRY / BAGIAN DARI BATCH) ───
   const sendSingleQueueItem = useCallback(
-    async (item) => {
+    async (item, { reusableMediaEl = null } = {}) => {
       if (!socketRef.current || connectionStatus !== 'connected') {
         throw new Error('Perangkat WA belum tertaut aktif.');
       }
+
+      pauseActiveMediaPreviews();
 
       setStickerQueue((prev) =>
         prev.map((it) => (it.id === item.id ? { ...it, status: 'composing', error: null } : it))
       );
 
       const payload = await buildStickerSendPayload({
-        item
+        item,
+        reusableMediaEl
       });
 
       setStickerQueue((prev) =>
@@ -1215,7 +1242,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
 
       return res;
     },
-    [connectionStatus, deviceToken, sessionId]
+    [connectionStatus, deviceToken, sessionId, pauseActiveMediaPreviews]
   );
 
   // Kirim Langsung 1 Ini dari Mode A
@@ -1230,6 +1257,8 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       setMobileTab('wa');
       return;
     }
+
+    pauseActiveMediaPreviews();
 
     const vStart = isVideoSource ? Math.max(0, Number(videoStartSec) || 0) : 0;
     const vTotal = Number(visualFileMeta?.duration) || effectiveBounds.duration;
@@ -1270,7 +1299,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
     setIsBatchSending(true);
     setBatchProgress({ current: 1, total: 1, label: 'Merakit & mengirim Stiker ke WA...' });
     try {
-      await sendSingleQueueItem(tempItem);
+      await sendSingleQueueItem(tempItem, { reusableMediaEl: sourceMedia });
       onShowToast?.('Stiker terkirim ke chat WA Anda sendiri!', 'success');
     } catch (err) {
       setWaError(err.message || 'Gagal mengirim stiker.');

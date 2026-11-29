@@ -608,7 +608,7 @@ async function canvasToWebpBytes(canvas, quality) {
   return new Uint8Array(buf);
 }
 
-async function seekVideoFast(videoEl, targetTime, timeoutMs = 95) {
+async function seekVideoFast(videoEl, targetTime, timeoutMs = 2500) {
   if (Math.abs((videoEl.currentTime || 0) - targetTime) < 0.015) return;
   await new Promise((resolve) => {
     let done = false;
@@ -743,6 +743,10 @@ export async function buildWaWebpStickerBlob({
     canvas.height = pass1.size;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+
+    if (isVideoEl && sourceMedia.readyState < 2) {
+      await sourceMedia.play().then(() => sourceMedia.pause()).catch(() => {});
+    }
 
     for (let i = 0; i < masterCount; i++) {
       const tSec = i * pass1Plan.stepSec;
@@ -989,37 +993,136 @@ async function blobToBase64Local(blob) {
   });
 }
 
+function mountOffscreenVideoElement(srcUrl) {
+  const videoEl = document.createElement('video');
+  videoEl.muted = true;
+  videoEl.defaultMuted = true;
+  videoEl.playsInline = true;
+  videoEl.setAttribute('playsinline', '');
+  videoEl.setAttribute('webkit-playsinline', '');
+  videoEl.crossOrigin = 'anonymous';
+  videoEl.preload = 'auto';
+
+  Object.assign(videoEl.style, {
+    position: 'fixed',
+    left: '-9999px',
+    top: '-9999px',
+    width: '2px',
+    height: '2px',
+    opacity: '0.001',
+    pointerEvents: 'none',
+    zIndex: '-1'
+  });
+
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.appendChild(videoEl);
+  }
+  videoEl.src = srcUrl;
+  try {
+    videoEl.load();
+  } catch {}
+  return videoEl;
+}
+
+function buildVideoDecodeError(videoEl, fileName) {
+  const code = videoEl?.error?.code;
+  if (code === 3 || code === 4) {
+    const err = new Error(
+      'Format codec video ini (kemungkinan HEVC/H.265) tidak didukung browser HP Anda. Coba kompres/re-save ke MP4 H.264 standar.'
+    );
+    err.isCodecError = true;
+    return err;
+  }
+  return new Error(`Browser gagal memuat video: ${fileName}`);
+}
+
+function waitForVideoReady(videoEl, fileName, timeoutMs = 12000) {
+  if (videoEl.readyState >= 2) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      videoEl.removeEventListener('loadeddata', onReady);
+      videoEl.removeEventListener('canplay', onReady);
+      videoEl.removeEventListener('error', onErr);
+      clearTimeout(timer);
+    };
+    const onReady = () => {
+      if (settled || videoEl.readyState < 2) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(buildVideoDecodeError(videoEl, fileName));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (videoEl.readyState >= 2) {
+        resolve();
+      } else {
+        reject(new Error(`Waktu muat video habis: ${fileName}`));
+      }
+    }, timeoutMs);
+
+    videoEl.addEventListener('loadeddata', onReady);
+    videoEl.addEventListener('canplay', onReady);
+    videoEl.addEventListener('error', onErr);
+  });
+}
+
+/**
+ * Muat video secara aman di DOM off-screen + retry klon Blob RAM bila File handle Android expired.
+ */
+export async function loadVideoElementSafely(fileOrBlob) {
+  if (!fileOrBlob) throw new Error('Berkas video belum dipilih.');
+  const fileName = fileOrBlob.name || 'video.mp4';
+  const tryLoadFromSource = async (blobSrc) => {
+    const objectUrl = URL.createObjectURL(blobSrc);
+    const videoEl = mountOffscreenVideoElement(objectUrl);
+    try {
+      await waitForVideoReady(videoEl, fileName, 12000);
+      if (videoEl.readyState < 2) {
+        await videoEl.play().then(() => videoEl.pause()).catch(() => {});
+      }
+      validateSourceMediaDimensions(videoEl);
+      return { mediaEl: videoEl, objectUrl, isVideo: true };
+    } catch (err) {
+      releaseMediaElement(videoEl, objectUrl);
+      throw err;
+    }
+  };
+
+  try {
+    return await tryLoadFromSource(fileOrBlob);
+  } catch (firstErr) {
+    try {
+      const ab = await fileOrBlob.arrayBuffer();
+      const freshBlob = new Blob([ab], { type: fileOrBlob.type || 'video/mp4' });
+      return await tryLoadFromSource(freshBlob);
+    } catch (retryErr) {
+      if (retryErr?.isCodecError) throw retryErr;
+      if (firstErr?.isCodecError) throw firstErr;
+      throw retryErr || firstErr;
+    }
+  }
+}
+
 export async function loadMediaElementFromFile(file) {
   if (!file) throw new Error('Berkas visual belum dipilih.');
   const mime = String(file.type || '').toLowerCase();
-  const isVideo = mime.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/i.test(file.name);
+  const isVideo = mime.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv|3gp)$/i.test(file.name);
+
+  if (isVideo) {
+    return loadVideoElementSafely(file);
+  }
+
   const objectUrl = URL.createObjectURL(file);
-
   try {
-    if (isVideo) {
-      const videoEl = document.createElement('video');
-      videoEl.muted = true;
-      videoEl.playsInline = true;
-      videoEl.crossOrigin = 'anonymous';
-      videoEl.preload = 'auto';
-      videoEl.src = objectUrl;
-
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Waktu muat video habis: ${file.name}`)), 10000);
-        videoEl.onloadeddata = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        videoEl.onerror = () => {
-          clearTimeout(timer);
-          reject(new Error(`Browser gagal memuat video: ${file.name}`));
-        };
-      });
-
-      validateSourceMediaDimensions(videoEl);
-      return { mediaEl: videoEl, objectUrl, isVideo: true };
-    }
-
     const imgEl = new Image();
     imgEl.crossOrigin = 'anonymous';
     imgEl.src = objectUrl;
@@ -1039,11 +1142,12 @@ export async function loadMediaElementFromFile(file) {
 }
 
 export function releaseMediaElement(mediaEl, objectUrl) {
-  if (typeof HTMLVideoElement !== 'undefined' && mediaEl instanceof HTMLVideoElement) {
+  if (mediaEl) {
     try {
-      mediaEl.pause();
-      mediaEl.removeAttribute('src');
-      mediaEl.load();
+      if (typeof mediaEl.pause === 'function') mediaEl.pause();
+      if (typeof mediaEl.removeAttribute === 'function') mediaEl.removeAttribute('src');
+      if (typeof mediaEl.load === 'function') mediaEl.load();
+      if (typeof mediaEl.remove === 'function') mediaEl.remove();
     } catch {}
   }
   if (objectUrl) {
@@ -1219,14 +1323,27 @@ export async function createPlainTestStickerWebpBase64(packName = 'Kuro E2EE Tes
 /**
  * Tahap 2 Kompositor: Siapkan paket Stiker WebP 512x512 + optional audio/muxed container siap kirim WA.
  */
-export async function buildStickerSendPayload({ item, blueprint, onProgress }) {
+export async function buildStickerSendPayload({ item, blueprint, reusableMediaEl = null, onProgress }) {
   let loaded = null;
   try {
     if (!item?.visualFile) {
       throw new Error('Berkas visual item antrean tidak tersedia.');
     }
 
-    loaded = await loadMediaElementFromFile(item.visualFile);
+    try {
+      loaded = await loadMediaElementFromFile(item.visualFile);
+    } catch (loadErr) {
+      if (reusableMediaEl) {
+        try {
+          const { isVideo: isBorrowedVideo } = validateSourceMediaDimensions(reusableMediaEl);
+          loaded = { mediaEl: reusableMediaEl, objectUrl: '', isVideo: isBorrowedVideo, isBorrowed: true };
+        } catch {
+          throw loadErr;
+        }
+      } else {
+        throw loadErr;
+      }
+    }
     const { mediaEl, isVideo } = loaded;
 
     let audioBuf = item.audioBuffer || null;
@@ -1383,7 +1500,13 @@ export async function buildStickerSendPayload({ item, blueprint, onProgress }) {
     };
   } finally {
     if (loaded) {
-      releaseMediaElement(loaded.mediaEl, loaded.objectUrl);
+      if (loaded.isBorrowed) {
+        try {
+          if (typeof loaded.mediaEl?.pause === 'function') loaded.mediaEl.pause();
+        } catch {}
+      } else {
+        releaseMediaElement(loaded.mediaEl, loaded.objectUrl);
+      }
     }
   }
 }

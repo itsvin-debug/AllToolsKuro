@@ -19,52 +19,89 @@ function getAudioContextCtor() {
  */
 export async function probeVideoMetadata(file) {
   if (!file) throw new Error('File video belum dipilih.');
-  const url = URL.createObjectURL(file);
-  const videoEl = document.createElement('video');
-  videoEl.muted = true;
-  videoEl.playsInline = true;
-  videoEl.preload = 'metadata';
+
+  const probeBlob = async (blobSrc) => {
+    const url = URL.createObjectURL(blobSrc);
+    const videoEl = document.createElement('video');
+    videoEl.muted = true;
+    videoEl.defaultMuted = true;
+    videoEl.playsInline = true;
+    videoEl.setAttribute('playsinline', '');
+    videoEl.setAttribute('webkit-playsinline', '');
+    videoEl.preload = 'metadata';
+    Object.assign(videoEl.style, {
+      position: 'fixed',
+      left: '-9999px',
+      top: '-9999px',
+      width: '2px',
+      height: '2px',
+      opacity: '0.001',
+      pointerEvents: 'none',
+      zIndex: '-1'
+    });
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(videoEl);
+    }
+
+    try {
+      videoEl.src = url;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Waktu muat metadata habis: ${file.name}`)), 10000);
+        videoEl.onloadedmetadata = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        videoEl.onerror = () => {
+          clearTimeout(timer);
+          const code = videoEl?.error?.code;
+          if (code === 3 || code === 4) {
+            reject(new Error('Format codec video ini (kemungkinan HEVC/H.265) tidak didukung browser HP Anda. Coba kompres/re-save ke MP4 H.264 standar.'));
+            return;
+          }
+          reject(new Error(`Video tidak dapat dibaca browser: ${file.name}`));
+        };
+      });
+
+      const duration = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 5;
+      const width = Number(videoEl.videoWidth) || 512;
+      const height = Number(videoEl.videoHeight) || 512;
+      const hasAudioTrackHint =
+        typeof videoEl.mozHasAudio === 'boolean'
+          ? videoEl.mozHasAudio
+          : videoEl.audioTracks
+            ? videoEl.audioTracks.length > 0
+            : true;
+
+      return {
+        duration,
+        width,
+        height,
+        hasAudioTrackHint,
+        defaultStartSec: 0,
+        defaultEndSec: Number(Math.max(0.5, Math.min(duration, 3.5)).toFixed(1))
+      };
+    } finally {
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+        videoEl.remove();
+      } catch {}
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+  };
 
   try {
-    videoEl.src = url;
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`Waktu muat metadata habis: ${file.name}`)), 9000);
-      videoEl.onloadedmetadata = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      videoEl.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error(`Video tidak dapat dibaca browser: ${file.name}`));
-      };
-    });
-
-    const duration = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 5;
-    const width = Number(videoEl.videoWidth) || 512;
-    const height = Number(videoEl.videoHeight) || 512;
-    const hasAudioTrackHint =
-      typeof videoEl.mozHasAudio === 'boolean'
-        ? videoEl.mozHasAudio
-        : videoEl.audioTracks
-          ? videoEl.audioTracks.length > 0
-          : true;
-
-    return {
-      duration,
-      width,
-      height,
-      hasAudioTrackHint,
-      defaultStartSec: 0,
-      defaultEndSec: Number(Math.max(0.5, Math.min(duration, 8.0)).toFixed(1))
-    };
-  } finally {
+    return await probeBlob(file);
+  } catch (firstErr) {
     try {
-      videoEl.removeAttribute('src');
-      videoEl.load();
-    } catch {}
-    try {
-      URL.revokeObjectURL(url);
-    } catch {}
+      const ab = await file.arrayBuffer();
+      return await probeBlob(new Blob([ab], { type: file.type || 'video/mp4' }));
+    } catch (retryErr) {
+      throw retryErr || firstErr;
+    }
   }
 }
 
