@@ -1,4 +1,5 @@
 const fs = require('fs');
+const path = require('path');
 const QRCode = require('qrcode');
 const NodeCache = require('node-cache');
 const baileysModule = require('@whiskeysockets/baileys');
@@ -98,6 +99,44 @@ function getSentMessage(session, messageId) {
     return undefined;
   }
   return entry.message;
+}
+
+/**
+ * Resolve pesan untuk Baileys getMessage hanya berdasarkan key.id agar PN vs LID selalu tembus.
+ */
+function resolveMessageForGetMessage(session, key) {
+  const id = key?.id;
+  if (!session || !id) return undefined;
+  const sent = getSentMessage(session, id);
+  if (sent) return sent;
+  const cached = session.msgCache?.get(id);
+  if (cached) return cached;
+  return undefined;
+}
+
+/**
+ * Guard anti-loop retry: maksimal 1x recovery per msgId dalam 15 detik dan hanya untuk retryCount <= 2.
+ */
+function claimSelfRetryRecoverySlot(session, msgId, retryCount = 1, now = Date.now(), windowMs = 15000) {
+  if (!session || !msgId) return { allowed: false, reason: 'invalid_args' };
+  const safeCount = Number(retryCount || 1);
+  if (!Number.isFinite(safeCount) || safeCount > 2) {
+    return { allowed: false, reason: 'retry_count_exceeded' };
+  }
+
+  if (!(session.retryHandledMap instanceof Map)) {
+    session.retryHandledMap = new Map();
+  }
+  for (const [id, ts] of session.retryHandledMap.entries()) {
+    if (now - ts > windowMs) {
+      session.retryHandledMap.delete(id);
+    }
+  }
+  if (session.retryHandledMap.has(msgId)) {
+    return { allowed: false, reason: 'cooldown_active' };
+  }
+  session.retryHandledMap.set(msgId, now);
+  return { allowed: true };
 }
 
 function watchE2eeMessageId(session, messageId) {
@@ -630,15 +669,7 @@ async function startBaileys(
       maxMsgRetryCount: 5,
       logger: pinoSilent,
       printQRInTerminal: false,
-      getMessage: async (key) => {
-        const id = key?.id;
-        if (!id) return undefined;
-        const sent = getSentMessage(session, id);
-        if (sent) return sent;
-        const cached = session.msgCache?.get(id);
-        if (cached) return cached;
-        return undefined;
-      }
+      getMessage: async (key) => resolveMessageForGetMessage(session, key)
     });
 
     // Pasang sniffer stiker audio pada socket baru (termasuk setelah cold-boot / 515 / reconnect)
@@ -714,66 +745,120 @@ async function startBaileys(
             phase,
             event: rType,
             isError: rType === 'error',
-            detail: `CB:receipt ${eventLabel} dari ${String(attrs.from || '').split('@')[0]}`
+            detail: `CB:receipt ${eventLabel} dari ${maskPhone(attrs.from)}`
           });
         }
       };
 
       sock.ws.on('CB:receipt', async (node) => {
-        let handledSelfLidRetry = false;
+        let handledSelfRetry = false;
         try {
           logReceiptTrace(node);
 
           const attrs = node?.attrs || {};
           const msgId = String(attrs.id || '');
           const rType = String(attrs.type || '');
+          const children = Array.isArray(node?.content) ? node.content : [];
+          const retryNode = children.find((c) => c?.tag === 'retry');
+          const retryCount = Number(retryNode?.attrs?.count || 1);
           const senderStr = String(attrs.participant || attrs.from || '');
           const { ownLidDigits, ownPnDigits } = getOwnerDigitsSet(sock);
-          const senderDigits = senderStr.split('@')[0].split(':')[0].replace(/\D/g, '');
-          const isSelfLidRetry = Boolean(
+          const senderUserPart = senderStr.split('@')[0];
+          const [senderDigitsRaw, senderDevRaw] = senderUserPart.split(':');
+          const senderDigits = String(senderDigitsRaw || '').replace(/\D/g, '');
+          const devNum = senderDevRaw !== undefined && /^\d+$/.test(senderDevRaw) ? Number(senderDevRaw) : 0;
+
+          const isSelfRetry = Boolean(
             msgId &&
               rType === 'retry' &&
-              senderStr.includes('@lid') &&
-              ownLidDigits &&
-              senderDigits === ownLidDigits
+              ((ownLidDigits && senderDigits === ownLidDigits) || (ownPnDigits && senderDigits === ownPnDigits))
+          );
+          const recipientStr = String(attrs.recipient || '');
+          const needsLidOrSelfRecovery = Boolean(
+            senderStr.includes('@lid') || recipientStr.includes('@lid') || !recipientStr
           );
 
-          // Baileys 6.7.24 sendMessagesAgain memaksa assertSessions([ownLid], true) saat device undefined -> memicu loop Closing session
-          if (isSelfLidRetry) {
-            handledSelfLidRetry = true;
-            const cachedProto = getSentMessage(session, msgId);
-            const ackAttrs = {
-              id: msgId,
-              to: attrs.from,
-              class: 'receipt',
-              type: 'retry'
-            };
-            if (attrs.participant) ackAttrs.participant = attrs.participant;
-            if (attrs.recipient) ackAttrs.recipient = attrs.recipient;
-            await sock.sendNode({ tag: 'ack', attrs: ackAttrs }).catch(() => {});
+          // Tangani retry self-chat PN/LID dengan guard 1x per 15s + assertSessions tunggal agar bebas loop
+          if (isSelfRetry && needsLidOrSelfRecovery) {
+            const cachedProto = resolveMessageForGetMessage(session, { id: msgId });
+            if (cachedProto) {
+              handledSelfRetry = true;
+              const ackAttrs = {
+                id: msgId,
+                to: attrs.from,
+                class: 'receipt',
+                type: 'retry'
+              };
+              if (attrs.participant) ackAttrs.participant = attrs.participant;
+              if (attrs.recipient) ackAttrs.recipient = attrs.recipient;
+              await sock.sendNode({ tag: 'ack', attrs: ackAttrs }).catch(() => {});
 
-            const retryKey = `self_lid_retry:${msgId}`;
-            const prevCount = Number(session.msgRetryCounterCache?.get?.(retryKey) || 0);
-            const targetPnJid = attrs.recipient && attrs.recipient.endsWith('@s.whatsapp.net')
-              ? attrs.recipient
-              : ownPnDigits
+              const slot = claimSelfRetryRecoverySlot(session, msgId, retryCount);
+              if (!slot.allowed) {
+                console.warn(
+                  `[E2EE-RETRY-SKIP] device=${maskDeviceId(sessionId)} id=${msgId} reason=${slot.reason} count=#${retryCount}`
+                );
+                return;
+              }
+
+              const targetPnJid = ownPnDigits
                 ? `${ownPnDigits}@s.whatsapp.net`
-                : '';
+                : recipientStr.endsWith('@s.whatsapp.net')
+                  ? recipientStr
+                  : session.accountJid || '';
 
-            if (cachedProto && targetPnJid && prevCount < 1) {
-              session.msgRetryCounterCache?.set?.(retryKey, prevCount + 1);
+              if (!targetPnJid) return;
+
+              // Reset hanya sesi Signal spesifik pengirim/target agar paket berikutnya memakai pkmsg segar
+              const purgeTargets = Array.from(new Set([senderDigits, ownPnDigits].filter(Boolean)));
+              const nullSessionMap = {};
+              for (const u of purgeTargets) {
+                const key = `${u}.${devNum}`;
+                nullSessionMap[key] = null;
+                try {
+                  const filePath = path.join(sessionDir, `session-${u}.${devNum}.json`);
+                  if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+                } catch (_) {}
+              }
+              if (Object.keys(nullSessionMap).length > 0 && typeof sock.authState?.keys?.set === 'function') {
+                await sock.authState.keys.set({ session: nullSessionMap }).catch(() => {});
+              }
+
+              await sock.assertSessions([targetPnJid], true).catch((err) => {
+                console.warn(
+                  `[E2EE-RETRY ${maskDeviceId(sessionId)}] Gagal assertSessions id=${msgId}:`,
+                  sanitizeErrorMessage(err)
+                );
+              });
+
+              const participantPnJid = devNum > 0 ? `${ownPnDigits}:${devNum}@s.whatsapp.net` : targetPnJid;
               await sock.relayMessage(targetPnJid, cachedProto, {
                 messageId: msgId,
-                useUserDevicesCache: false
-              }).catch((err) => {
-                console.warn(`[E2EE-RETRY ${maskDeviceId(sessionId)}] Gagal retry tunggal id=${msgId}:`, sanitizeErrorMessage(err));
+                participant: { jid: participantPnJid, count: retryCount }
               });
-            }
-            return;
-          }
-        } catch (_) {}
 
-        if (!handledSelfLidRetry) {
+              emitAuthSnapshotNow(io, sessionId, session);
+              console.log(
+                `[E2EE-RETRY-RECOVERED] device=${maskDeviceId(sessionId)} id=${msgId} from=${maskPhone(senderStr)} to=${maskPhone(targetPnJid)} retry=#${retryCount}`
+              );
+              pushDeliveryTrace(io, sessionId, session, {
+                messageId: msgId,
+                phase: 'retry_recovered',
+                event: 'self_retry_recovered',
+                isError: false,
+                detail: `Recovery #${retryCount} ke ${maskPhone(targetPnJid)} via pkmsg segar`
+              });
+              return;
+            }
+          }
+        } catch (retryErr) {
+          console.warn(
+            `[E2EE-RETRY ${maskDeviceId(sessionId)}] Gagal recovery:`,
+            sanitizeErrorMessage(retryErr)
+          );
+        }
+
+        if (!handledSelfRetry) {
           for (const listener of origReceiptListeners) {
             try {
               listener.call(sock.ws, node);
@@ -1486,6 +1571,8 @@ module.exports = {
   softRestartBaileysPreserveAuth,
   rememberSentMessage,
   getSentMessage,
+  resolveMessageForGetMessage,
+  claimSelfRetryRecoverySlot,
   watchE2eeMessageId,
   pruneSentMessageStore,
   pushCalibrationLog,
