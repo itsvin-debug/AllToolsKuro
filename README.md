@@ -122,8 +122,8 @@ Studio stiker audio asli WhatsApp (`#134`) yang memproses seluruh media 100% di 
 - **2 Mode Pembuatan Fleksibel**:
   - **Foto/Video + Sound**: Menggabungkan 1 visual foto/video dengan file audio eksternal atau trek suara asli video, dilengkapi validasi file otomatis & preset efek gerak foto.
   - **Multi Video (Batch)**: Memproses hingga 10 video bersuara sekaligus dengan penyuntingan durasi video/audio terpadu, framing, latar belakang, teks meme, dan metadata **Nama Pack WA & Pembuat**.
-- **Simulasi Stiker WA Interaktif**: Pratinjau chat 1:1 *real-time* (video *auto-loop* + teks meme + toggle speaker) untuk memeriksa gerak dan potongan audio (hingga **6 detik**) sebelum dikirim.
-- **Kompresi WebP Adaptif & Antrean Campuran**: Ekstraksi frame mulus via `requestVideoFrameCallback` dengan batas ukuran aman WhatsApp `<= 470 KB` serta antrean sequential hingga 15 item campuran langsung ke chat WA pribadi via Kode Pairing atau QR.
+- **Simulasi Stiker WA Interaktif**: Pratinjau chat 1:1 *real-time* (video *auto-loop* + teks meme + toggle speaker) untuk memeriksa gerak dan potongan audio (**visual video hingga 30 detik yang otomatis berputar/loop** serta **audio/sound bebas durasi**) sebelum dikirim.
+- **Kompresi WebP Adaptif & Antrean Campuran**: Ekstraksi frame mulus dengan kompresi adaptif WebP dan bitrate audio Opus adaptif di sisi browser agar tetap di bawah batas aman WhatsApp, serta antrean sequential hingga 15 item campuran langsung ke chat WA pribadi via Kode Pairing atau QR.
 
 #### I. KuroBot (Asisten AI & Tur Interaktif 20 Fitur)
 Asisten maskot interaktif berbasis SVG + CSS keyframes yang menyatu di seluruh halaman:
@@ -242,24 +242,24 @@ Aplikasi frontend akan aktif di `http://localhost:5173` dan server backend lokal
 
 ---
 
-## 5. Sistem Proteksi Repositori Publik (Env Guard) & Hardening Keamanan
+## 5. Sistem Proteksi Repositori Publik & Hardening Keamanan
 
-Repositori ini menerapkan sistem keamanan `EnvGuard` (`backend/src/middlewares/envGuard.js` dan `api/_envGuard.js`) serta pengerasan arsitektur pada layanan WhatsApp (`wa-backend/`) dan frontend:
-- Saat dijalankan pada mode kloning publik (tanpa `ADMIN_PASSWORD` atau `KURO_ADMIN_SECRET`), seluruh endpoint mutasi administratif (`/api/admin/*`, `/api/locked-tools`) otomatis terkunci dengan respons `403 Forbidden` terstandarisasi.
-- Seluruh verifikasi kredensial divalidasi secara kriptografis di sisi server; tidak ada password, secret token, atau kunci enkripsi yang tertanam pada bundle JavaScript sisi klien.
+Repositori ini menerapkan lapisan penjagaan akses berbasis konfigurasi server (*Environment Guard*) serta pengerasan arsitektur menyeluruh pada layanan backend dan frontend:
+- Saat dijalankan pada mode kloning publik tanpa kredensial administratif yang dikonfigurasi, endpoint administratif otomatis dinonaktifkan dengan respons penolakan terstandarisasi.
+- Seluruh verifikasi otentikasi dilakukan di sisi server secara kriptografis; tidak ada password, secret token, atau kunci rahasia yang tertanam pada bundle JavaScript sisi klien.
 
-### Arsitektur Keamanan & Privasi (`wa-backend/` Security Hardening)
-- **Keaslian Pustaka Protokol**: Menggunakan `@whiskeysockets/baileys@6.7.24` langsung dari registry npm resmi tanpa dependensi tercemar.
-- **Isolasi Multi-Perangkat 2-Lapis**: Setiap browser/perangkat memakai pasangan `deviceId` dan `deviceSecret` yang diverifikasi konstan waktu melalui `crypto.timingSafeEqual`, sehingga sesi WhatsApp antar perangkat tidak pernah saling tertukar atau dibajak.
-- **Pemrosesan Media Zero-Disk**: Seluruh pengiriman stiker WebP & audio Ogg/Opus diproses 100% di RAM tanpa pernah menulis atau menyimpan file media pengguna ke disk server Render.
-- **Zero-PII Log Masking**: Nomor WhatsApp, alamat LID, dan `deviceId` otomatis disamarkan di seluruh output log server.
-- **Strict CORS & Header Keamanan**: Pembatasan origin ketat via environment variable `ALLOWED_ORIGINS` (domain Vercel, runtime APK Capacitor, dan localhost pengembangan), HTTP Security Headers pada `vercel.json` & Express, serta `sourcemap: false` pada build produksi (`frontend/vite.config.js`).
-- **Anti-Abuse Rate Limiting & Batas Payload**: Rate limit khusus permintaan Kode Pairing dan pengiriman stiker serta batas maksimum payload Socket.IO `2 MB`.
+### Arsitektur Keamanan & Privasi
+- **Keaslian Pustaka Resmi**: Seluruh dependensi protokol dan utilitas berasal dari registry resmi tanpa modifikasi pihak ketiga yang tidak terverifikasi.
+- **Isolasi Sesi Multi-Perangkat 2-Lapis**: Setiap sesi perangkat diisolasi secara independen dan diverifikasi menggunakan pembandingan konstan waktu (*constant-time comparison*) agar sesi antar pengguna tidak dapat saling tertukar atau dibajak.
+- **Pemrosesan Media Zero-Disk**: Pemrosesan serta pengiriman media berlangsung 100% di memori (RAM) dan di perangkat pengguna tanpa menyimpan file media pengguna secara permanen ke disk server.
+- **Zero-PII Log Masking**: Data sensitif pengguna (nomor telepon, pengidentifikasi akun, dan identitas perangkat) disamarkan secara otomatis di seluruh catatan log server.
+- **Strict CORS & HTTP Security Headers**: Pembatasan origin lintas-situs yang ketat melalui environment variable `ALLOWED_ORIGINS`, penerapan header keamanan HTTP standar, serta penonaktifan *sourcemap* pada build produksi.
+- **Anti-Abuse Rate Limiting & Batas Payload**: Pembatasan frekuensi permintaan pada endpoint sensitif dan pembatasan ukuran payload untuk mencegah penyalahgunaan layanan.
 
-### Konfigurasi Environment Variable Tambahan (`wa-backend/`)
+### Konfigurasi Environment Variable Tambahan
 | Variabel | Fungsi | Contoh Nilai |
 |:---|:---|:---|
-| `ALLOWED_ORIGINS` | Daftar origin CORS yang diizinkan mengakses `wa-backend/` (dipisah koma) | `https://alltoolskuro.vercel.app,http://localhost:5173,capacitor://localhost` |
+| `ALLOWED_ORIGINS` | Daftar origin CORS yang diizinkan mengakses layanan backend (dipisah koma) | `https://your-domain.vercel.app,http://localhost:5173` |
 
 ---
 
@@ -270,61 +270,18 @@ Struktur organisasi berkas utama proyek:
 <!-- AUTO-TREE-START -->
 ```text
 AllToolsKuro/
-├── .kilo/
-│   ├── .gitignore
-│   └── agent-manager.json
-├── android/
-│   ├── .gradle/
-│   │   ├── 8.14.3/
-│   │   ├── buildOutputCleanup/
-│   │   ├── vcs-1/
-│   │   └── file-system.probe
-│   ├── .idea/
-│   │   ├── caches/
-│   │   ├── .gitignore
-│   │   ├── android.iml
-│   │   ├── AndroidProjectSystem.xml
-│   │   ├── gradle.xml
-│   │   ├── misc.xml
-│   │   ├── modules.xml
-│   │   ├── runConfigurations.xml
-│   │   └── workspace.xml
+├── android/                   # Proyek wrapper Android (Capacitor)
 │   ├── app/
-│   │   ├── src/
-│   │   ├── .gitignore
-│   │   ├── build.gradle
-│   │   ├── capacitor.build.gradle
-│   │   └── proguard-rules.pro
 │   ├── capacitor-cordova-android-plugins/
-│   │   ├── src/
-│   │   ├── build.gradle
-│   │   └── cordova.variables.gradle
-│   ├── gradle/
-│   │   └── wrapper/
-│   ├── .gitignore
+│   ├── gradle/wrapper/
 │   ├── build.gradle
 │   ├── capacitor.settings.gradle
 │   ├── gradle.properties
 │   ├── gradlew
 │   ├── gradlew.bat
-│   ├── local.properties
 │   ├── settings.gradle
 │   └── variables.gradle
-├── api/
-│   ├── _envGuard.js
-│   ├── _security.js
-│   ├── chat.js
-│   ├── compress-pdf.js
-│   ├── download.js
-│   ├── jj-finder.js
-│   ├── link-to-doc.js
-│   ├── locked-tools.js
-│   ├── media.js
-│   ├── proxy-doc-image.js
-│   ├── proxy-download.js
-│   ├── resolve.js
-│   ├── system-battery.js
-│   └── version.js
+├── api/                       # Serverless API endpoints & security handlers
 ├── assets/
 │   ├── icon-background.png
 │   ├── icon-foreground.png
@@ -333,7 +290,6 @@ AllToolsKuro/
 │   └── splash.png
 ├── backend/
 │   ├── bin/
-│   │   └── yt-dlp.exe
 │   ├── src/
 │   │   ├── controllers/
 │   │   ├── middlewares/
@@ -341,21 +297,13 @@ AllToolsKuro/
 │   │   ├── services/
 │   │   └── server.js
 │   ├── uploads/
-│   │   ├── temp/
-│   │   └── .gitkeep
 │   ├── package-lock.json
 │   └── package.json
 ├── backend-python/
-│   ├── __pycache__/
-│   │   └── app.cpython-314.pyc
 │   ├── services/
-│   │   ├── __pycache__/
 │   │   ├── jj_service.py
 │   │   └── resolver_service.py
 │   ├── static/
-│   │   ├── index.html
-│   │   ├── script.js
-│   │   └── style.css
 │   ├── app.py
 │   ├── requirements.txt
 │   ├── script_jj.py
@@ -364,49 +312,32 @@ AllToolsKuro/
 │   └── opkuro.js
 ├── frontend/
 │   ├── public/
-│   │   ├── photos/
-│   │   ├── videos/
-│   │   ├── AllToolsKuro.apk
-│   │   ├── favicon.svg
-│   │   ├── icons.svg
-│   │   └── version.json
 │   ├── src/
 │   │   ├── assets/
 │   │   ├── components/
-│   │   ├── config/
+│   │   ├── features/
 │   │   ├── hooks/
 │   │   ├── services/
+│   │   ├── shared/
 │   │   ├── utils/
 │   │   ├── App.css
 │   │   ├── App.jsx
 │   │   ├── index.css
 │   │   └── main.jsx
-│   ├── .gitignore
-│   ├── .oxlintrc.json
 │   ├── index.html
 │   ├── package-lock.json
 │   ├── package.json
-│   ├── README.md
 │   └── vite.config.js
+├── wa-backend/                # Layanan real-time E2EE WhatsApp Audio Sticker Studio
 ├── icons/
-│   ├── icon-128.webp
-│   ├── icon-192.webp
-│   ├── icon-256.webp
-│   ├── icon-48.webp
-│   ├── icon-512.webp
-│   ├── icon-72.webp
-│   └── icon-96.webp
 ├── photos/
-│   └── apkicon.jpeg
 ├── scripts/
 │   ├── audit-secrets.js
 │   └── generate-readme.js
 ├── .gitignore
 ├── .vercelignore
-├── AGENTS.md
 ├── AllToolsKuro.apk
 ├── capacitor.config.json
-├── GEMINI.md
 ├── install.ps1
 ├── install.sh
 ├── package-lock.json
