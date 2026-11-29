@@ -9,12 +9,22 @@ const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : nu
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
 export const MAX_VIDEO_CLIP_SEC = 6;
 export const VIDEO_COMPRESS_PASSES = [
-  { size: 352, fps: 14, maxFrames: 42, quality: 0.62 },
-  { size: 320, fps: 12, maxFrames: 36, quality: 0.52 },
-  { size: 288, fps: 12, maxFrames: 32, quality: 0.42 },
-  { size: 256, fps: 10, maxFrames: 28, quality: 0.34 },
-  { size: 240, fps: 10, maxFrames: 24, quality: 0.26 }
+  { size: 352, fps: 12, quality: 0.58 },
+  { size: 304, fps: 11, quality: 0.46 },
+  { size: 272, fps: 10, quality: 0.36 },
+  { size: 240, fps: 10, quality: 0.28 },
+  { size: 224, fps: 9, quality: 0.22 },
+  { size: 192, fps: 8, quality: 0.18 }
 ];
+
+export function computePassFramePlan(clipDur, pass) {
+  const safeDur = Math.max(0.5, Number(clipDur) || 3);
+  const fps = Math.max(8, Number(pass?.fps) || 10);
+  const targetFrames = Math.max(2, Math.min(72, Math.round(safeDur * fps)));
+  const durationMs = Math.max(60, Math.round(1000 / fps));
+  const stepSec = 1 / fps;
+  return { targetFrames, durationMs, stepSec, fps };
+}
 
 /**
  * Validasi ketat file unggahan (MIME + ekstensi) per kolom unggah di Mode A dan Mode B.
@@ -724,11 +734,10 @@ export async function buildWaWebpStickerBlob({
       : clipDur;
     const seekBase = Math.min(Math.max(0, videoTotalDur - 0.1), rawStart);
 
-    // Ekstrak master frame 1x di Pass 1 (352px, 14 fps, max 42 frame) lalu re-sample tanpa re-seek
+    // Ekstrak master frame 1x di Pass 1 (352px, 12 fps, hingga 72 frame untuk 6 detik) lalu resample tanpa re-seek
     const pass1 = VIDEO_COMPRESS_PASSES[0];
-    const pass1StepSec = 1 / pass1.fps;
-    const pass1DurationMs = Math.max(60, Math.round(1000 / pass1.fps));
-    const masterCount = Math.min(pass1.maxFrames, Math.max(2, Math.round(clipDur * pass1.fps)));
+    const pass1Plan = computePassFramePlan(clipDur, pass1);
+    const masterCount = pass1Plan.targetFrames;
 
     canvas.width = pass1.size;
     canvas.height = pass1.size;
@@ -736,7 +745,7 @@ export async function buildWaWebpStickerBlob({
     ctx.imageSmoothingQuality = 'high';
 
     for (let i = 0; i < masterCount; i++) {
-      const tSec = i * pass1StepSec;
+      const tSec = i * pass1Plan.stepSec;
       if (isVideoEl) {
         const seekTime = videoTotalDur > 0.1 ? (seekBase + (tSec % videoTotalDur)) % videoTotalDur : 0;
         await seekVideoFast(sourceMedia, seekTime);
@@ -744,7 +753,7 @@ export async function buildWaWebpStickerBlob({
 
       renderStickerCanvasFrame(ctx, sourceMedia, { ...renderOptions, canvasSize: pass1.size }, tSec);
       const webpBytes = await canvasToWebpBytes(canvas, pass1.quality);
-      masterFrames.push({ webpBytes, durationMs: pass1DurationMs });
+      masterFrames.push({ webpBytes, durationMs: pass1Plan.durationMs });
       onProgress?.(Math.min(72, Math.round(((i + 1) / masterCount) * 72)));
     }
 
@@ -755,21 +764,19 @@ export async function buildWaWebpStickerBlob({
     for (let pIdx = 1; pIdx < VIDEO_COMPRESS_PASSES.length; pIdx++) {
       if (finalMuxed.byteLength <= MAX_ANIMATED_WEBP_BYTES) break;
       const pass = VIDEO_COMPRESS_PASSES[pIdx];
-      const passStepSec = 1 / pass.fps;
-      const passDurationMs = Math.max(60, Math.round(1000 / pass.fps));
-      const targetCount = Math.min(pass.maxFrames, Math.max(2, Math.round(clipDur * pass.fps)));
+      const passPlan = computePassFramePlan(clipDur, pass);
 
       const sampled = [];
-      for (let i = 0; i < targetCount; i++) {
-        const tTarget = i * passStepSec;
-        const mIdx = Math.min(masterFrames.length - 1, Math.round(tTarget * pass1.fps));
+      for (let i = 0; i < passPlan.targetFrames; i++) {
+        const tTarget = i * passPlan.stepSec;
+        const mIdx = Math.min(masterFrames.length - 1, Math.round(tTarget * pass1Plan.fps));
         sampled.push(masterFrames[mIdx]);
       }
 
-      workingFrames = await reencodeFramesToSize(sampled, pass.size, pass.quality, passDurationMs);
+      workingFrames = await reencodeFramesToSize(sampled, pass.size, pass.quality, passPlan.durationMs);
       workingSize = pass.size;
       finalMuxed = muxAnimatedWebp(workingFrames, packMeta, workingSize, { enforceAnimCap: false });
-      onProgress?.(Math.min(95, 72 + pIdx * 5));
+      onProgress?.(Math.min(96, 72 + pIdx * 4));
     }
 
     if (finalMuxed.byteLength > MAX_ANIMATED_WEBP_BYTES) {
