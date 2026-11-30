@@ -10,208 +10,79 @@ const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : nu
 export const MAX_ANIMATED_WEBP_BYTES = 470 * 1024;
 export const MAX_VIDEO_CLIP_SEC = 30;
 export const VIDEO_COMPRESS_PASSES = [
-  { size: 352, fps: 15, quality: 0.62 },
-  { size: 320, fps: 14, quality: 0.54 },
-  { size: 288, fps: 12, quality: 0.46 },
-  { size: 256, fps: 12, quality: 0.38 }
+  { size: 384, fps: 15, quality: 0.62 },
+  { size: 352, fps: 14, quality: 0.54 },
+  { size: 320, fps: 12, quality: 0.46 },
+  { size: 288, fps: 12, quality: 0.38 }
 ];
 
-// Smart Tier Smooth-First (lantai >= 7-8 fps untuk durasi 1-30s, dikemas optimal <= 470 KB)
+// Tier resolusi kelipatan 16 dengan lantai >= 8 fps (durasi per frame 66-125ms)
 export function selectVideoCompressPasses(clipDur) {
   const safeDur = Math.max(0.5, Math.min(MAX_VIDEO_CLIP_SEC, Number(clipDur) || 3));
-  if (safeDur <= 3.5) {
+  if (safeDur <= 4.0) {
     return [
-      { size: 352, fps: 15, quality: 0.62 },
-      { size: 304, fps: 14, quality: 0.54 },
-      { size: 272, fps: 12, quality: 0.46 }
+      { size: 384, fps: 15 },
+      { size: 352, fps: 14 },
+      { size: 320, fps: 12 },
+      { size: 288, fps: 12 }
     ];
   }
-  if (safeDur <= 6.0) {
+  if (safeDur <= 8.0) {
     return [
-      { size: 320, fps: 12, quality: 0.52 },
-      { size: 272, fps: 12, quality: 0.44 },
-      { size: 240, fps: 10, quality: 0.38 }
+      { size: 320, fps: 12 },
+      { size: 288, fps: 12 },
+      { size: 256, fps: 11 },
+      { size: 224, fps: 10 }
     ];
   }
-  if (safeDur <= 12.0) {
+  if (safeDur <= 18.0) {
     return [
-      { size: 256, fps: 10, quality: 0.46 },
-      { size: 224, fps: 10, quality: 0.40 },
-      { size: 200, fps: 9, quality: 0.34 }
-    ];
-  }
-  if (safeDur <= 20.0) {
-    return [
-      { size: 224, fps: 9, quality: 0.42 },
-      { size: 200, fps: 8, quality: 0.36 },
-      { size: 184, fps: 8, quality: 0.30 }
+      { size: 256, fps: 10 },
+      { size: 224, fps: 10 },
+      { size: 208, fps: 9 },
+      { size: 192, fps: 9 },
+      { size: 160, fps: 8 }
     ];
   }
   return [
-    { size: 200, fps: 8, quality: 0.38 },
-    { size: 184, fps: 7, quality: 0.32 },
-    { size: 168, fps: 7, quality: 0.28 }
+    { size: 208, fps: 9 },
+    { size: 192, fps: 8 },
+    { size: 176, fps: 8 },
+    { size: 160, fps: 8 }
   ];
 }
 
 export function computePassFramePlan(clipDur, pass) {
   const safeDur = Math.max(0.5, Number(clipDur) || 3);
-  const fps = Math.max(2, Number(pass?.fps) || 8);
-  const targetFrames = Math.max(2, Math.min(300, Math.round(safeDur * fps)));
-  const durationMs = Math.max(20, Math.round(1000 / fps));
-  const stepSec = 1 / fps;
-  return { targetFrames, durationMs, stepSec, fps };
+  const clipDurMs = Math.max(500, Math.round(safeDur * 1000));
+  const fps = Math.max(8, Number(pass?.fps) || 8);
+  const frameCount = Math.max(2, Math.ceil(clipDurMs / 140), Math.round(safeDur * fps));
+  const frameStepSec = safeDur / frameCount;
+  const baseDurationMs = Math.max(40, Math.min(140, Math.round(1000 / fps)));
+  return {
+    targetFrames: frameCount,
+    frameCount,
+    durationMs: baseDurationMs,
+    baseDurationMs,
+    stepSec: frameStepSec,
+    frameStepSec,
+    fps
+  };
 }
 
 /**
- * Hitung durationMs setiap frame dengan kompensasi galat kumulatif agar sum(durationMs) === clipDurMs (0 ms drift).
+ * Distribusi durationMs seragam per frame agar sum(durationMs) === clipDurMs tanpa penumpukan frame akhir.
  */
-export function computeZeroDriftDurations(frameCount, clipDurMs, mediaTimes = null) {
+export function computeZeroDriftDurations(frameCount, clipDurMs, _unusedMediaTimes = null) {
   const n = Math.max(1, Math.round(Number(frameCount) || 1));
   const totalMs = Math.max(20 * n, Math.round(Number(clipDurMs) || 1000));
-  const hasValidMedia =
-    Array.isArray(mediaTimes) &&
-    mediaTimes.length === n &&
-    Number.isFinite(mediaTimes[0]) &&
-    Number.isFinite(mediaTimes[n - 1]) &&
-    mediaTimes[n - 1] > mediaTimes[0];
-
-  const totalSpanSec = Math.max(0.05, totalMs / 1000);
   const durations = new Array(n);
-  let accumulatedMs = 0;
 
   for (let i = 0; i < n; i++) {
-    if (i === n - 1) {
-      durations[i] = Math.max(20, totalMs - accumulatedMs);
-      accumulatedMs += durations[i];
-      break;
-    }
-
-    const rawTargetEnd = hasValidMedia
-      ? Math.round(((mediaTimes[i + 1] - mediaTimes[0]) / totalSpanSec) * totalMs)
-      : Math.round(((i + 1) / n) * totalMs);
-
-    const maxAllowedEnd = totalMs - 20 * (n - 1 - i);
-    const clampedEnd = Math.min(maxAllowedEnd, Math.max(accumulatedMs + 20, rawTargetEnd));
-    const dur = clampedEnd - accumulatedMs;
-    durations[i] = dur;
-    accumulatedMs = clampedEnd;
+    durations[i] = Math.round(((i + 1) * totalMs) / n) - Math.round((i * totalMs) / n);
   }
 
   return durations;
-}
-
-/**
- * Hitung rata-rata selisih absolut RGB antar dua buffer piksel RGBA (sub-sampled).
- */
-export function computeMeanRgbAbsDiff(rgbaA, rgbaB, pixelStep = 4) {
-  if (!rgbaA || !rgbaB || rgbaA.length !== rgbaB.length || rgbaA.length < 4) return Infinity;
-  const stride = Math.max(4, (Number(pixelStep) || 4) * 4);
-  let sum = 0;
-  let count = 0;
-  for (let i = 0; i + 2 < rgbaA.length; i += stride) {
-    sum +=
-      (Math.abs(rgbaA[i] - rgbaB[i]) +
-        Math.abs(rgbaA[i + 1] - rgbaB[i + 1]) +
-        Math.abs(rgbaA[i + 2] - rgbaB[i + 2])) /
-      3;
-    count++;
-  }
-  return count > 0 ? sum / count : 0;
-}
-
-/**
- * Gabungkan frame nyaris identik sambil mempertahankan sum(durationMs) tetap 100% eksak (Zero-Drift).
- */
-export function coalesceNearDuplicateFrames(frames = [], { diffThreshold = 2.2, maxMergedMs = 1500 } = {}) {
-  if (!Array.isArray(frames) || frames.length <= 1) return Array.isArray(frames) ? [...frames] : [];
-
-  const kept = [{ ...frames[0] }];
-  for (let i = 1; i < frames.length; i++) {
-    const cur = frames[i];
-    const prev = kept[kept.length - 1];
-    const prevMs = Number(prev.durationMs) || 0;
-    const curMs = Number(cur.durationMs) || 0;
-    const diff = computeMeanRgbAbsDiff(prev.sampleRgba, cur.sampleRgba, 4);
-
-    if (diff < diffThreshold && prevMs < maxMergedMs && prevMs + curMs <= maxMergedMs) {
-      prev.durationMs = prevMs + curMs;
-      try {
-        if (typeof cur.drawable?.close === 'function') cur.drawable.close();
-        else if (cur.canvasSnap && 'width' in cur.canvasSnap) {
-          cur.canvasSnap.width = 0;
-          cur.canvasSnap.height = 0;
-        }
-      } catch {}
-    } else {
-      kept.push({ ...cur });
-    }
-  }
-  return kept;
-}
-
-/**
- * Temukan kotak area berubah (dirty-rect) dengan koordinat & dimensi kelipatan 2 untuk chunk ANMF WebP.
- */
-export function computeDirtyRectBounds(prevRgba, currRgba, width, height, pixelDiffThreshold = 10) {
-  if (!prevRgba || !currRgba || prevRgba.length !== currRgba.length || width < 16 || height < 16) {
-    return { x: 0, y: 0, w: width, h: height, useFullFrame: true };
-  }
-
-  let minX = width;
-  let minY = height;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < height; y++) {
-    const rowOff = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      const off = rowOff + x * 4;
-      if (
-        Math.abs(currRgba[off] - prevRgba[off]) > pixelDiffThreshold ||
-        Math.abs(currRgba[off + 1] - prevRgba[off + 1]) > pixelDiffThreshold ||
-        Math.abs(currRgba[off + 2] - prevRgba[off + 2]) > pixelDiffThreshold ||
-        Math.abs(currRgba[off + 3] - prevRgba[off + 3]) > pixelDiffThreshold
-      ) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  if (maxX < minX || maxY < minY) {
-    return { x: 0, y: 0, w: Math.min(width, 16), h: Math.min(height, 16), useFullFrame: false };
-  }
-
-  let x = minX & ~1;
-  let y = minY & ~1;
-  let cropW = Math.min(width - x, (maxX - x + 2) & ~1);
-  let cropH = Math.min(height - y, (maxY - y + 2) & ~1);
-
-  if (cropW < 16) {
-    cropW = Math.min(width - x, 16);
-    if (cropW < 16) {
-      x = Math.max(0, (width - 16) & ~1);
-      cropW = Math.min(width - x, 16);
-    }
-  }
-  if (cropH < 16) {
-    cropH = Math.min(height - y, 16);
-    if (cropH < 16) {
-      y = Math.max(0, (height - 16) & ~1);
-      cropH = Math.min(height - y, 16);
-    }
-  }
-
-  const dirtyArea = cropW * cropH;
-  const fullArea = width * height;
-  if (dirtyArea <= 0.72 * fullArea && cropW >= 16 && cropH >= 16) {
-    return { x, y, w: cropW, h: cropH, useFullFrame: false };
-  }
-
-  return { x: 0, y: 0, w: width, h: height, useFullFrame: true };
 }
 
 /**
@@ -486,8 +357,10 @@ export function validateWaWebpBinary(webpBytes, { expectAnimated, enforceStaticC
   if (expectAnimated === true && (!hasAnim || !hasAnmf || (vp8xFlags & 0x02) === 0)) {
     throw new Error('Stiker animasi wajib memiliki flag ANIM, chunk ANIM, dan minimal 1 frame ANMF.');
   }
-  if (isAnimated && enforceAnimCap && webpBytes.length > 480 * 1024) {
-    throw new Error(`Ukuran WebP animasi (${(webpBytes.length / 1024).toFixed(1)} KB) melebihi batas aman 480 KB.`);
+  if (isAnimated && enforceAnimCap && webpBytes.length > MAX_ANIMATED_WEBP_BYTES) {
+    throw new Error(
+      `Ukuran WebP animasi (${(webpBytes.length / 1024).toFixed(1)} KB) melebihi batas aman 470 KB.`
+    );
   }
   if (!isAnimated && enforceStaticCap && webpBytes.length > 100 * 1024) {
     throw new Error(`Ukuran WebP statis (${(webpBytes.length / 1024).toFixed(1)} KB) melebihi target 100 KB.`);
@@ -498,6 +371,85 @@ export function validateWaWebpBinary(webpBytes, { expectAnimated, enforceStaticC
 
 export function verifyWebpRiffIntegrity(webpBytes, options = {}) {
   return validateWaWebpBinary(webpBytes, options);
+}
+
+/**
+ * Validasi ketat biner Animated WebP (RIFF, VP8X ANIM, loop=0, minimal 2 Full-Frame ANMF <= 150ms, <= 470 KB).
+ */
+export function validateAnimatedWebpBuffer(
+  webpBytes,
+  { maxBytes = MAX_ANIMATED_WEBP_BYTES, minFrameDurationMs = 20, maxFrameDurationMs = 150 } = {}
+) {
+  const bytes = webpBytes instanceof Uint8Array ? webpBytes : new Uint8Array(webpBytes || []);
+  const enforceCap = Number.isFinite(maxBytes);
+  const chunks = validateWaWebpBinary(bytes, { expectAnimated: true, enforceAnimCap: false });
+
+  if (enforceCap && bytes.length > maxBytes) {
+    throw new Error(
+      `Ukuran Animated WebP (${(bytes.length / 1024).toFixed(1)} KB) melebihi batas ${(maxBytes / 1024).toFixed(0)} KB.`
+    );
+  }
+
+  const vp8x = chunks[0];
+  const vp8xWidth = (vp8x.data[4] | (vp8x.data[5] << 8) | (vp8x.data[6] << 16)) + 1;
+  const vp8xHeight = (vp8x.data[7] | (vp8x.data[8] << 8) | (vp8x.data[9] << 16)) + 1;
+
+  const anim = chunks.find((c) => c.fourCC === 'ANIM');
+  if (!anim || anim.data.length < 6) {
+    throw new Error('Chunk ANIM Animated WebP tidak lengkap.');
+  }
+  const loopCount = anim.data[4] | (anim.data[5] << 8);
+  if (loopCount !== 0) {
+    throw new Error(`Loop count ANIM (${loopCount}) wajib bernilai 0 (infinite loop).`);
+  }
+
+  const anmfChunks = chunks.filter((c) => c.fourCC === 'ANMF');
+  if (anmfChunks.length < 2) {
+    throw new Error(`Minimal 2 chunk ANMF diperlukan untuk stiker animasi (ditemukan ${anmfChunks.length}).`);
+  }
+
+  let totalDurationMs = 0;
+  let observedMinDur = Infinity;
+  let observedMaxDur = 0;
+
+  for (let i = 0; i < anmfChunks.length; i++) {
+    const d = anmfChunks[i].data;
+    if (d.length < 24) {
+      throw new Error(`Chunk ANMF #${i} korup atau terlalu pendek.`);
+    }
+    const frameX = (d[0] | (d[1] << 8) | (d[2] << 16)) * 2;
+    const frameY = (d[3] | (d[4] << 8) | (d[5] << 16)) * 2;
+    const frameW = (d[6] | (d[7] << 8) | (d[8] << 16)) + 1;
+    const frameH = (d[9] | (d[10] << 8) | (d[11] << 16)) + 1;
+    const durationMs = d[12] | (d[13] << 8) | (d[14] << 16);
+    const flags = d[15];
+
+    if (frameX !== 0 || frameY !== 0 || frameW !== vp8xWidth || frameH !== vp8xHeight) {
+      throw new Error(`Frame ANMF #${i} wajib Full-Frame (0,0 ${vp8xWidth}x${vp8xHeight}), terbaca (${frameX},${frameY} ${frameW}x${frameH}).`);
+    }
+    if (flags !== 0x02) {
+      throw new Error(`Frame ANMF #${i} memiliki flags=${flags}, wajib 0x02.`);
+    }
+    if (durationMs < minFrameDurationMs || durationMs > maxFrameDurationMs) {
+      throw new Error(
+        `Durasi frame ANMF #${i} (${durationMs}ms) di luar rentang aman ${minFrameDurationMs}-${maxFrameDurationMs}ms.`
+      );
+    }
+
+    totalDurationMs += durationMs;
+    if (durationMs < observedMinDur) observedMinDur = durationMs;
+    if (durationMs > observedMaxDur) observedMaxDur = durationMs;
+  }
+
+  return {
+    width: vp8xWidth,
+    height: vp8xHeight,
+    frameCount: anmfChunks.length,
+    totalDurationMs,
+    minFrameDurationMs: observedMinDur,
+    maxFrameDurationMs: observedMaxDur,
+    byteLength: bytes.length
+  };
 }
 
 export function injectExifIntoStaticWebp(webpBytes, meta = {}) {
@@ -532,12 +484,17 @@ export function injectWhatsAppExifToWebp(webpBytes, packName = 'Kuro Sound Stick
   return injectExifIntoStaticWebp(webpBytes, { packName, publisher });
 }
 
-export function muxAnimatedWebp(framesPayload = [], meta = {}, canvasSize = 512, { enforceAnimCap = true } = {}) {
+export function muxAnimatedWebp(
+  framesPayload = [],
+  meta = {},
+  canvasSize = 512,
+  { enforceAnimCap = true, maxFrameDurationMs = 150 } = {}
+) {
   if (!Array.isArray(framesPayload) || framesPayload.length === 0) {
     throw new Error('Minimal 1 frame diperlukan untuk membuat stiker animasi WebP.');
   }
 
-  const dim = Math.max(64, Math.min(512, Math.round(Number(canvasSize) || 512)));
+  const dim = Math.max(128, Math.min(512, Math.round(Number(canvasSize) || 512)));
   const maxCoord = dim - 1;
   let hasAlpha = false;
   const anmfChunks = [];
@@ -552,19 +509,15 @@ export function muxAnimatedWebp(framesPayload = [], meta = {}, canvasSize = 512,
       hasAlpha = true;
     }
 
-    const fx = Math.max(0, Math.floor((Number(frame.x) || 0) / 2));
-    const fy = Math.max(0, Math.floor((Number(frame.y) || 0) / 2));
-    const fw = Math.max(1, Math.min(dim - fx * 2, Math.round(Number(frame.w) || dim)));
-    const fh = Math.max(1, Math.min(dim - fy * 2, Math.round(Number(frame.h) || dim)));
-
     const encodedSub = concatUint8Arrays(subChunks.map((c) => buildRiffChunk(c.fourCC, c.data)));
+    const safeDur = Math.max(20, Math.min(maxFrameDurationMs, Math.round(Number(frame.durationMs) || 83)));
     const header = new Uint8Array(16);
-    writeUint24LE(header, 0, fx);
-    writeUint24LE(header, 3, fy);
-    writeUint24LE(header, 6, fw - 1);
-    writeUint24LE(header, 9, fh - 1);
-    writeUint24LE(header, 12, Math.max(20, Math.round(frame.durationMs || 83)));
-    header[15] = typeof frame.flags === 'number' ? (frame.flags & 0x03) : 0x02;
+    writeUint24LE(header, 0, 0);
+    writeUint24LE(header, 3, 0);
+    writeUint24LE(header, 6, maxCoord);
+    writeUint24LE(header, 9, maxCoord);
+    writeUint24LE(header, 12, safeDur);
+    header[15] = 0x02;
 
     const anmfPayload = concatUint8Arrays([header, encodedSub]);
     anmfChunks.push(buildRiffChunk('ANMF', anmfPayload));
@@ -588,74 +541,60 @@ export function muxAnimatedWebp(framesPayload = [], meta = {}, canvasSize = 512,
     ...anmfChunks,
     buildRiffChunk('EXIF', exifPayload)
   ]);
-  verifyWebpRiffIntegrity(out, { expectAnimated: true, enforceAnimCap });
+  validateAnimatedWebpBuffer(out, {
+    maxBytes: enforceAnimCap ? MAX_ANIMATED_WEBP_BYTES : Infinity,
+    maxFrameDurationMs
+  });
   return out;
 }
 
-/**
- * Pangkas frame secara merata sambil menjaga total durasi animasi bila pass terhemat masih melampaui maxBytes.
- */
 export function fitAnimatedFramesWithinLimit(frames = [], meta = {}, canvasSize = 192, maxBytes = MAX_ANIMATED_WEBP_BYTES) {
-  let working = frames.map((f) => ({ ...f }));
-  let muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+  let working = frames.map((f) => ({
+    webpBytes: f.webpBytes,
+    durationMs: Math.max(20, Math.min(140, Math.round(Number(f.durationMs) || 100)))
+  }));
+  let muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false, maxFrameDurationMs: 140 });
 
   while (muxed.byteLength > maxBytes && working.length > 2) {
-    const next = [];
-    for (let i = 0; i < working.length; i += 2) {
-      const a = working[i];
-      const b = working[i + 1];
-      next.push({
-        webpBytes: a.webpBytes,
-        durationMs: Math.min(2500, (a.durationMs || 100) + (b ? b.durationMs || 100 : 0))
-      });
-    }
-    if (next.length === working.length) break;
-    working = next;
-    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
-  }
-
-  while (muxed.byteLength > maxBytes && working.length > 1) {
-    working = [
-      {
-        webpBytes: working[0].webpBytes,
-        durationMs: Math.min(2500, Math.round(working.reduce((s, f) => s + (f.durationMs || 100), 0)))
-      }
-    ];
-    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+    working = working.filter((_, idx) => idx % 2 === 0);
+    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false, maxFrameDurationMs: 140 });
   }
 
   if (muxed.byteLength > maxBytes) {
     throw new Error(`Ukuran WebP animasi (${(muxed.byteLength / 1024).toFixed(1)} KB) tetap melebihi batas ${(maxBytes / 1024).toFixed(0)} KB.`);
   }
-  validateWaWebpBinary(muxed, { expectAnimated: true, enforceAnimCap: true });
+  validateAnimatedWebpBuffer(muxed, { maxBytes });
   return muxed;
 }
 
 /**
- * Potong frame dari bagian akhir secara proporsional agar durasi tetap >= 10 fps (halus, tidak patah-patah).
+ * Jaring pengaman darurat terakhir bila seluruh tier pada kualitas minimum tetap melebihi maxBytes.
  */
-export function trimTailFramesWithinLimit(frames = [], meta = {}, canvasSize = 240, maxBytes = MAX_ANIMATED_WEBP_BYTES) {
-  let working = frames.map((f) => ({ ...f }));
-  let muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+export function trimTailFramesWithinLimit(frames = [], meta = {}, canvasSize = 160, maxBytes = MAX_ANIMATED_WEBP_BYTES) {
+  let working = frames.map((f) => ({
+    webpBytes: f.webpBytes,
+    durationMs: Math.max(40, Math.min(140, Math.round(Number(f.durationMs) || 100)))
+  }));
+  let muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false, maxFrameDurationMs: 140 });
 
   while (muxed.byteLength > maxBytes && working.length > 2) {
     const ratio = maxBytes / Math.max(maxBytes + 1, muxed.byteLength);
     const stepDrop = Math.max(1, working.length - Math.max(2, Math.floor(working.length * ratio * 0.94)));
     working = working.slice(0, Math.max(2, working.length - stepDrop));
-    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false });
+    muxed = muxAnimatedWebp(working, meta, canvasSize, { enforceAnimCap: false, maxFrameDurationMs: 140 });
   }
 
   if (muxed.byteLength > maxBytes) {
     throw new Error(
-      `Ukuran WebP animasi (${(muxed.byteLength / 1024).toFixed(1)} KB) masih melebihi batas aman ${(maxBytes / 1024).toFixed(0)} KB. Potong durasi video lebih pendek (maks 3.5–6 detik).`
+      `Ukuran WebP animasi (${(muxed.byteLength / 1024).toFixed(1)} KB) masih melebihi batas aman ${(maxBytes / 1024).toFixed(0)} KB. Potong durasi video lebih pendek.`
     );
   }
-  validateWaWebpBinary(muxed, { expectAnimated: true, enforceAnimCap: true });
+  validateAnimatedWebpBuffer(muxed, { maxBytes, maxFrameDurationMs: 140 });
   return muxed;
 }
 
 /**
- * Bungkus WebP statis menjadi Animated WebP 2-frame ringan (VP8X+ANIM+2xANMF+EXIF) agar kompatibel dengan Stiker Audio WA.
+ * Bungkus WebP statis menjadi Animated WebP 2-frame Full-Frame agar kompatibel dengan Stiker Audio WA.
  */
 export function wrapStaticWebpToAnimatedWebp(staticWebpBytes, meta = {}) {
   const bytes = staticWebpBytes instanceof Uint8Array ? staticWebpBytes : new Uint8Array(staticWebpBytes);
@@ -672,57 +611,69 @@ export function wrapStaticWebpToAnimatedWebp(staticWebpBytes, meta = {}) {
 
   const animated = muxAnimatedWebp(
     [
-      { webpBytes: bytes, durationMs: 500 },
-      { webpBytes: bytes, durationMs: 500 }
+      { webpBytes: bytes, durationMs: 125 },
+      { webpBytes: bytes, durationMs: 125 }
     ],
-    meta
+    meta,
+    512
   );
-  validateWaWebpBinary(animated, { expectAnimated: true });
+  validateAnimatedWebpBuffer(animated);
   return animated;
 }
 
-/**
- * Renderer Kotak 1:1 Terpadu (Mendukung skala 192px..512px untuk kompresi adaptif maupun Live Preview)
- */
-export function renderStickerCanvasFrame(ctx, sourceMedia, options = {}, tSec = 0) {
-  if (!ctx) return;
+let sharedProgressiveScratch512 = null;
+
+function getProgressiveScratch512() {
+  if (typeof document === 'undefined') return null;
+  if (!sharedProgressiveScratch512) {
+    sharedProgressiveScratch512 = document.createElement('canvas');
+    sharedProgressiveScratch512.width = 512;
+    sharedProgressiveScratch512.height = 512;
+  } else if (sharedProgressiveScratch512.width !== 512 || sharedProgressiveScratch512.height !== 512) {
+    sharedProgressiveScratch512.width = 512;
+    sharedProgressiveScratch512.height = 512;
+  }
+  const ctx = sharedProgressiveScratch512.getContext('2d', { alpha: true });
+  if (!ctx) return null;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  const size = Math.max(64, Number(options.canvasSize) || ctx.canvas?.width || 512);
-  const scale = size / 512;
+  return { canvas: sharedProgressiveScratch512, ctx };
+}
+
+function drawVisualLayersToContext(targetCtx, sourceMedia, options, targetSize, tSec) {
+  const scale = targetSize / 512;
   const {
-    cropMode = 'cover', // 'cover' | 'contain'
-    bgStyle = 'solid', // 'solid' | 'blur' | 'transparent'
+    cropMode = 'cover',
+    bgStyle = 'solid',
     bgColor = '#111827',
-    motionEffect = 'static', // 'static' | 'zoom' | 'bounce' | 'wobble'
-    stickerText = '',
-    textPosition = 'bottom', // 'bottom' | 'middle' | 'top'
-    textSize = 46,
+    motionEffect = 'static',
     audioPulse = 0
   } = options;
 
-  ctx.clearRect(0, 0, size, size);
+  targetCtx.imageSmoothingEnabled = true;
+  targetCtx.imageSmoothingQuality = 'high';
+  targetCtx.clearRect(0, 0, targetSize, targetSize);
 
   if (sourceMedia) {
     const mediaW = sourceMedia.videoWidth || sourceMedia.naturalWidth || sourceMedia.width || 0;
     const mediaH = sourceMedia.videoHeight || sourceMedia.naturalHeight || sourceMedia.height || 0;
     if (mediaW > 0 && mediaH > 0) {
       if (cropMode === 'contain' && bgStyle === 'blur') {
-        ctx.save();
-        const fillScale = Math.max(size / mediaW, size / mediaH) * 1.12;
+        targetCtx.save();
+        const fillScale = Math.max(targetSize / mediaW, targetSize / mediaH) * 1.12;
         const bgW = mediaW * fillScale;
         const bgH = mediaH * fillScale;
-        ctx.filter = `blur(${Math.max(4, Math.round(18 * scale))}px) brightness(0.68)`;
-        ctx.drawImage(sourceMedia, (size - bgW) * 0.5, (size - bgH) * 0.5, bgW, bgH);
-        ctx.restore();
+        targetCtx.filter = `blur(${Math.max(4, Math.round(18 * scale))}px) brightness(0.68)`;
+        targetCtx.drawImage(sourceMedia, (targetSize - bgW) * 0.5, (targetSize - bgH) * 0.5, bgW, bgH);
+        targetCtx.restore();
       } else if (bgStyle === 'solid') {
-        ctx.fillStyle = bgColor;
-        ctx.fillRect(0, 0, size, size);
+        targetCtx.fillStyle = bgColor;
+        targetCtx.fillRect(0, 0, targetSize, targetSize);
       }
 
       const baseScale = cropMode === 'contain'
-        ? Math.min(size / mediaW, size / mediaH)
-        : Math.max(size / mediaW, size / mediaH);
+        ? Math.min(targetSize / mediaW, targetSize / mediaH)
+        : Math.max(targetSize / mediaW, targetSize / mediaH);
 
       let extraScale = 1;
       let rotRad = 0;
@@ -744,18 +695,46 @@ export function renderStickerCanvasFrame(ctx, sourceMedia, options = {}, tSec = 
       const drawW = mediaW * baseScale * extraScale;
       const drawH = mediaH * baseScale * extraScale;
 
-      ctx.save();
-      ctx.translate(size * 0.5 + tx, size * 0.5 + ty);
-      if (rotRad !== 0) ctx.rotate(rotRad);
-      ctx.drawImage(sourceMedia, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
-      ctx.restore();
+      targetCtx.save();
+      targetCtx.translate(targetSize * 0.5 + tx, targetSize * 0.5 + ty);
+      if (rotRad !== 0) targetCtx.rotate(rotRad);
+      targetCtx.drawImage(sourceMedia, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+      targetCtx.restore();
     }
   } else if (bgStyle === 'solid') {
-    ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, size, size);
+    targetCtx.fillStyle = bgColor;
+    targetCtx.fillRect(0, 0, targetSize, targetSize);
+  }
+}
+
+/**
+ * Renderer 1:1 dengan 2-step progressive downscale (512px -> target) untuk mengurangi aliasing.
+ */
+export function renderStickerCanvasFrame(ctx, sourceMedia, options = {}, tSec = 0) {
+  if (!ctx) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const size = Math.max(64, Number(options.canvasSize) || ctx.canvas?.width || 512);
+  const scale = size / 512;
+  const {
+    stickerText = '',
+    textPosition = 'bottom',
+    textSize = 46
+  } = options;
+
+  const mediaW = sourceMedia ? (sourceMedia.videoWidth || sourceMedia.naturalWidth || sourceMedia.width || 0) : 0;
+  const mediaH = sourceMedia ? (sourceMedia.videoHeight || sourceMedia.naturalHeight || sourceMedia.height || 0) : 0;
+  const minSourceDim = Math.min(mediaW, mediaH);
+  const scratch = size < 512 && minSourceDim > 2 * size ? getProgressiveScratch512() : null;
+
+  if (scratch) {
+    drawVisualLayersToContext(scratch.ctx, sourceMedia, options, 512, tSec);
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(scratch.canvas, 0, 0, 512, 512, 0, 0, size, size);
+  } else {
+    drawVisualLayersToContext(ctx, sourceMedia, options, size, tSec);
   }
 
-  // Teks meme khas stiker WA (Kapital tebal, isi putih, outline hitam, drop shadow)
   const cleanText = String(stickerText || '').trim().toUpperCase();
   if (cleanText) {
     ctx.save();
@@ -922,48 +901,80 @@ async function seekVideoFast(videoEl, targetTime, timeoutMs = 1800) {
   });
 }
 
-// Tangkap frame video mentah via requestVideoFrameCallback + validasi piksel anti frame kosong/hitam
-async function captureSmoothVideoFrames(
+function disposeSnapshotItem(item) {
+  if (!item) return;
+  try {
+    if (typeof item.drawable?.close === 'function') item.drawable.close();
+    else if (item.drawable && 'width' in item.drawable) {
+      item.drawable.width = 0;
+      item.drawable.height = 0;
+    }
+    if (item.canvasSnap && 'width' in item.canvasSnap) {
+      item.canvasSnap.width = 0;
+      item.canvasSnap.height = 0;
+    }
+  } catch {}
+}
+
+async function snapshotCanvasToDrawable(sourceCanvas, size) {
+  if (typeof createImageBitmap === 'function') {
+    return await createImageBitmap(sourceCanvas);
+  }
+  const snap = document.createElement('canvas');
+  snap.width = size;
+  snap.height = size;
+  const snapCtx = snap.getContext('2d', { alpha: true });
+  snapCtx.imageSmoothingEnabled = true;
+  snapCtx.imageSmoothingQuality = 'high';
+  snapCtx.drawImage(sourceCanvas, 0, 0);
+  return snap;
+}
+
+// Tangkap frame video via requestVideoFrameCallback pada playbackRate=1.0 lalu lengkapi gap/ujung via seek
+async function captureConstantFrameRateVideo(
   video,
-  startSec,
-  endSec,
-  targetFps,
-  stageW,
-  stageH,
-  { onCaptureProgress } = {}
+  targetSeekTimes,
+  relTimes,
+  clipStart,
+  clipEnd,
+  frameStepSec,
+  masterSize,
+  renderOptions,
+  stageCanvas,
+  stageCtx,
+  masterCanvas,
+  masterCtx,
+  sampleCanvas,
+  sampleCtx,
+  onCaptureProgress
 ) {
   const supportsRVFC =
     typeof HTMLVideoElement !== 'undefined' &&
     typeof video?.requestVideoFrameCallback === 'function';
-  if (!supportsRVFC) return null;
+  if (!supportsRVFC || !Array.isArray(targetSeekTimes) || targetSeekTimes.length < 2) return null;
 
-  const clipDur = Math.max(0.5, endSec - startSec);
-  const safeFps = Math.max(2, Number(targetFps) || 8);
-  const stepSec = 1 / safeFps;
-  const maxFrames = Math.max(2, Math.min(300, Math.round(clipDur * safeFps)));
-
-  const capCanvas = document.createElement('canvas');
-  capCanvas.width = stageW;
-  capCanvas.height = stageH;
-  const capCtx = capCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
-  capCtx.imageSmoothingEnabled = true;
-  capCtx.imageSmoothingQuality = 'high';
-
-  const capturedEntries = [];
+  const frameCount = targetSeekTimes.length;
+  const clipDur = Math.max(0.5, clipEnd - clipStart);
+  const stageW = stageCanvas.width;
+  const stageH = stageCanvas.height;
+  const slots = new Array(frameCount).fill(null);
   const prevRate = video.playbackRate || 1;
   const prevMuted = video.muted;
   const prevLoop = video.loop;
   let rvfcId = 0;
   let timeoutId = null;
+  let validNonBlankFrames = 0;
+  let drainChain = Promise.resolve();
+  const pendingBitmaps = [];
 
-  const cleanupCapturedEntries = (entries) => {
-    for (const item of entries) {
-      if (item.bmpPromise) item.bmpPromise.then((b) => b.close()).catch(() => {});
-      if (item.canvasSnap) {
-        try {
-          item.canvasSnap.width = 0;
-          item.canvasSnap.height = 0;
-        } catch {}
+  const cleanupAll = () => {
+    for (const p of pendingBitmaps) {
+      if (p) p.then((b) => b?.close?.()).catch(() => {});
+    }
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i]) {
+        disposeSnapshotItem(slots[i]);
+        slots[i] = null;
       }
     }
   };
@@ -973,15 +984,15 @@ async function captureSmoothVideoFrames(
     video.pause();
     video.muted = true;
     video.loop = false;
-    await seekVideoFast(video, startSec);
+    await seekVideoFast(video, Math.max(0, clipStart - 0.02));
 
+    // Wajib 1.0x agar decoder Android tidak melompati frame atau menghentikan ekor klip lebih cepat
     try {
-      video.playbackRate = clipDur > 6 ? 2.0 : clipDur > 3.5 ? 1.5 : 1.0;
-    } catch {
       video.playbackRate = 1.0;
-    }
+    } catch {}
 
-    let nextSampleTime = startSec;
+    let nextIdx = 0;
+    let capturedQueued = 0;
 
     await new Promise((resolve, reject) => {
       let finished = false;
@@ -1010,51 +1021,89 @@ async function captureSmoothVideoFrames(
         else resolve();
       };
 
-      const handleEnded = () => {
-        finish(capturedEntries.length >= 2 ? null : new Error('Video berakhir sebelum frame cukup'));
-      };
+      const handleEnded = () => finish();
       video.addEventListener('ended', handleEnded);
 
       timeoutId = setTimeout(() => {
-        finish(capturedEntries.length >= 2 ? null : new Error('rVFC timeout'));
+        finish();
       }, Math.ceil(clipDur * 2000 + 8000));
 
       const onFrame = (_now, metadata) => {
         if (finished) return;
         const mTime = Number.isFinite(metadata?.mediaTime) ? metadata.mediaTime : Number(video.currentTime) || 0;
 
-        if (mTime < startSec - 0.05) {
+        if (mTime < targetSeekTimes[0] - Math.max(0.05, frameStepSec)) {
           rvfcId = video.requestVideoFrameCallback(onFrame);
           return;
         }
 
-        if (mTime >= nextSampleTime - 0.012 && capturedEntries.length < maxFrames) {
+        while (nextIdx + 1 < frameCount && mTime >= targetSeekTimes[nextIdx + 1] - frameStepSec * 0.4) {
+          nextIdx++;
+        }
+
+        if (
+          nextIdx < frameCount &&
+          !slots[nextIdx] &&
+          mTime >= targetSeekTimes[nextIdx] - Math.min(0.03, frameStepSec * 0.55)
+        ) {
+          const slotIndex = nextIdx;
+          const relSec = relTimes[slotIndex];
+          nextIdx++;
+          capturedQueued++;
+
           try {
             if (typeof createImageBitmap === 'function') {
-              capturedEntries.push({ bmpPromise: createImageBitmap(video), mediaTime: mTime });
+              const bmpPromise = createImageBitmap(video);
+              pendingBitmaps.push(bmpPromise);
+              drainChain = drainChain.then(async () => {
+                const rawBmp = await bmpPromise;
+                try {
+                  sampleCtx.clearRect(0, 0, sampleCanvas.width, sampleCanvas.height);
+                  sampleCtx.drawImage(rawBmp, 0, 0, sampleCanvas.width, sampleCanvas.height);
+                  if (!isCanvasBlankOrSolid(sampleCtx, sampleCanvas.width, sampleCanvas.height)) {
+                    validNonBlankFrames++;
+                  }
+                  renderStickerCanvasFrame(masterCtx, rawBmp, { ...renderOptions, canvasSize: masterSize }, relSec);
+                  const drawable = await snapshotCanvasToDrawable(masterCanvas, masterSize);
+                  slots[slotIndex] = { drawable };
+                } finally {
+                  try {
+                    rawBmp.close();
+                  } catch {}
+                }
+              });
             } else {
-              capCtx.clearRect(0, 0, stageW, stageH);
-              capCtx.drawImage(video, 0, 0, stageW, stageH);
               const snap = document.createElement('canvas');
               snap.width = stageW;
               snap.height = stageH;
               const snapCtx = snap.getContext('2d', { alpha: true });
               snapCtx.imageSmoothingEnabled = true;
               snapCtx.imageSmoothingQuality = 'high';
-              snapCtx.drawImage(capCanvas, 0, 0);
-              capturedEntries.push({ canvasSnap: snap, mediaTime: mTime });
+              snapCtx.drawImage(video, 0, 0, stageW, stageH);
+              drainChain = drainChain.then(async () => {
+                try {
+                  sampleCtx.clearRect(0, 0, sampleCanvas.width, sampleCanvas.height);
+                  sampleCtx.drawImage(snap, 0, 0, sampleCanvas.width, sampleCanvas.height);
+                  if (!isCanvasBlankOrSolid(sampleCtx, sampleCanvas.width, sampleCanvas.height)) {
+                    validNonBlankFrames++;
+                  }
+                  renderStickerCanvasFrame(masterCtx, snap, { ...renderOptions, canvasSize: masterSize }, relSec);
+                  const drawable = await snapshotCanvasToDrawable(masterCanvas, masterSize);
+                  slots[slotIndex] = { drawable };
+                } finally {
+                  snap.width = 0;
+                  snap.height = 0;
+                }
+              });
             }
-            onCaptureProgress?.(Math.min(40, Math.round((capturedEntries.length / maxFrames) * 40)));
-            while (nextSampleTime <= mTime + 0.005) {
-              nextSampleTime += stepSec;
-            }
+            onCaptureProgress?.(Math.min(44, Math.round((capturedQueued / frameCount) * 44)));
           } catch (err) {
             finish(err);
             return;
           }
         }
 
-        if (mTime >= endSec - 0.015 || capturedEntries.length >= maxFrames || video.ended) {
+        if (nextIdx >= frameCount || mTime >= clipEnd + 0.02 || video.ended) {
           finish();
           return;
         }
@@ -1069,44 +1118,28 @@ async function captureSmoothVideoFrames(
       }
     });
 
-    if (capturedEntries.length < Math.max(2, Math.floor(maxFrames * 0.55))) {
-      cleanupCapturedEntries(capturedEntries);
+    await drainChain;
+    const filledCount = slots.filter(Boolean).length;
+    if (filledCount < Math.ceil(frameCount * 0.9) || validNonBlankFrames === 0) {
+      cleanupAll();
       return null;
     }
 
-    const resolved = [];
-    let validNonBlankFrames = 0;
-    for (let i = 0; i < capturedEntries.length; i++) {
-      const entry = capturedEntries[i];
-      const drawable = entry.bmpPromise ? await entry.bmpPromise : entry.canvasSnap;
-      capCtx.clearRect(0, 0, stageW, stageH);
-      capCtx.drawImage(drawable, 0, 0, stageW, stageH);
-      const hasPixels = !isCanvasBlankOrSolid(capCtx, stageW, stageH);
+    // Lengkapi frame yang terlewat atau ujung klip yang belum terekam via sequential seek eksak
+    for (let i = 0; i < frameCount; i++) {
+      if (slots[i]) continue;
+      await seekVideoFast(video, targetSeekTimes[i]);
+      await waitOneAnimationFrame();
+      const hasPixels = await drawVideoFrameSafely(video, stageCanvas, stageCtx);
       if (hasPixels) validNonBlankFrames++;
-      resolved.push({ drawable, mediaTime: entry.mediaTime });
+      renderStickerCanvasFrame(masterCtx, stageCanvas, { ...renderOptions, canvasSize: masterSize }, relTimes[i]);
+      const drawable = await snapshotCanvasToDrawable(masterCanvas, masterSize);
+      slots[i] = { drawable };
     }
 
-    // Jika driver Android gagal mengirim gambar via rVFC playback, serahkan ke Fallback 2 (sequential seek 1x)
-    if (validNonBlankFrames === 0) {
-      for (const item of resolved) {
-        disposeSnapshotItem(item);
-      }
-      return null;
-    }
-
-    const targetTotalMs = Math.max(20 * resolved.length, Math.round(clipDur * 1000));
-    const durations = computeZeroDriftDurations(
-      resolved.length,
-      targetTotalMs,
-      resolved.map((item) => item.mediaTime)
-    );
-    return resolved.map((item, idx) => ({
-      drawable: item.drawable,
-      mediaTime: item.mediaTime,
-      durationMs: durations[idx]
-    }));
+    return { slots, validNonBlankCount: validNonBlankFrames };
   } catch {
-    cleanupCapturedEntries(capturedEntries);
+    cleanupAll();
     return null;
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
@@ -1118,82 +1151,80 @@ async function captureSmoothVideoFrames(
     } catch {}
     video.muted = prevMuted;
     video.loop = prevLoop;
-    try {
-      capCanvas.width = 0;
-      capCanvas.height = 0;
-    } catch {}
   }
 }
 
-function disposeSnapshotItem(item) {
-  if (!item) return;
-  try {
-    if (typeof item.drawable?.close === 'function') item.drawable.close();
-    else if (item.drawable && 'width' in item.drawable) {
-      item.drawable.width = 0;
-      item.drawable.height = 0;
-    }
-    if (item.canvasSnap && 'width' in item.canvasSnap) {
-      item.canvasSnap.width = 0;
-      item.canvasSnap.height = 0;
-    }
-  } catch {}
-}
+function downsampleToTierFrames(masterItems, targetFps, clipDurMs, masterFps) {
+  if (!masterItems || masterItems.length <= 2) return masterItems || [];
+  const targetCount = Math.max(2, Math.ceil(clipDurMs / 140), Math.round((clipDurMs / 1000) * targetFps));
+  const useAll = targetCount >= masterItems.length || targetFps >= masterFps;
+  const count = useAll ? masterItems.length : targetCount;
+  const durations = computeZeroDriftDurations(count, clipDurMs);
+  const out = new Array(count);
 
-function captureSmallSampleRgba(sampleCtx, sampleCanvas, drawable) {
-  sampleCtx.clearRect(0, 0, sampleCanvas.width, sampleCanvas.height);
-  sampleCtx.drawImage(drawable, 0, 0, sampleCanvas.width, sampleCanvas.height);
-  return new Uint8ClampedArray(sampleCtx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height).data);
-}
-
-function downsampleCoalescedSnapshots(coalescedItems, targetFps, clipDurMs, baseFps) {
-  if (!coalescedItems || coalescedItems.length <= 2 || targetFps >= baseFps) {
-    return coalescedItems;
+  for (let i = 0; i < count; i++) {
+    const srcIdx = useAll
+      ? i
+      : Math.min(masterItems.length - 1, Math.floor(((i + 0.5) * masterItems.length) / count));
+    out[i] = {
+      drawable: masterItems[srcIdx].drawable,
+      durationMs: durations[i]
+    };
   }
-
-  const starts = [];
-  let cursor = 0;
-  for (const item of coalescedItems) {
-    starts.push({ start: cursor, end: cursor + item.durationMs, item });
-    cursor += item.durationMs;
-  }
-
-  const targetCount = Math.max(2, Math.min(coalescedItems.length, Math.round((clipDurMs / 1000) * targetFps)));
-  const rawPicked = [];
-  for (let i = 0; i < targetCount; i++) {
-    const tMs = (i / Math.max(1, targetCount)) * clipDurMs;
-    const match = starts.find((s) => tMs >= s.start && tMs < s.end) || starts[starts.length - 1];
-    if (rawPicked.length === 0 || rawPicked[rawPicked.length - 1] !== match.item) {
-      rawPicked.push(match.item);
-    }
-  }
-
-  const finalCount = rawPicked.length;
-  if (finalCount <= 1) return coalescedItems;
-
-  const durations = computeZeroDriftDurations(finalCount, clipDurMs, null);
-  return rawPicked.map((it, idx) => ({
-    ...it,
-    durationMs: durations[idx]
-  }));
-}
-
-async function snapshotCanvasToDrawable(sourceCanvas, size) {
-  if (typeof createImageBitmap === 'function') {
-    return await createImageBitmap(sourceCanvas);
-  }
-  const snap = document.createElement('canvas');
-  snap.width = size;
-  snap.height = size;
-  const snapCtx = snap.getContext('2d', { alpha: true });
-  snapCtx.imageSmoothingEnabled = true;
-  snapCtx.imageSmoothingQuality = 'high';
-  snapCtx.drawImage(sourceCanvas, 0, 0);
-  return snap;
+  return out;
 }
 
 /**
- * Buat Blob Stiker WebP 1:1 (Statis atau Animasi Zero-Drift + Dirty-Rect + Binary Search <= 470 KB)
+ * Render ulang setiap frame ke targetSize dengan 2-step progressive downscale serta Full-Frame ANMF.
+ */
+async function reencodeFramesToSize(
+  tierItems,
+  targetSize,
+  quality,
+  { packMeta, tierCanvas, progressiveCanvas, masterSize }
+) {
+  tierCanvas.width = targetSize;
+  tierCanvas.height = targetSize;
+  const tierCtx = tierCanvas.getContext('2d', { alpha: true });
+  tierCtx.imageSmoothingEnabled = true;
+  tierCtx.imageSmoothingQuality = 'high';
+
+  const needTwoStep = masterSize > 2 * targetSize && Boolean(progressiveCanvas);
+  let midSize = 0;
+  let midCtx = null;
+  if (needTwoStep) {
+    midSize = Math.min(512, Math.max(targetSize * 2, Math.round((masterSize + targetSize) * 0.5)));
+    progressiveCanvas.width = midSize;
+    progressiveCanvas.height = midSize;
+    midCtx = progressiveCanvas.getContext('2d', { alpha: true });
+    midCtx.imageSmoothingEnabled = true;
+    midCtx.imageSmoothingQuality = 'high';
+  }
+
+  const encodedFrames = [];
+  for (let i = 0; i < tierItems.length; i++) {
+    const item = tierItems[i];
+    tierCtx.clearRect(0, 0, targetSize, targetSize);
+    if (needTwoStep && midCtx) {
+      midCtx.clearRect(0, 0, midSize, midSize);
+      midCtx.drawImage(item.drawable, 0, 0, midSize, midSize);
+      tierCtx.drawImage(progressiveCanvas, 0, 0, midSize, midSize, 0, 0, targetSize, targetSize);
+    } else {
+      tierCtx.drawImage(item.drawable, 0, 0, targetSize, targetSize);
+    }
+    const webpBytes = await canvasToWebpBytes(tierCanvas, quality);
+    encodedFrames.push({
+      webpBytes,
+      durationMs: item.durationMs
+    });
+  }
+
+  const muxed = muxAnimatedWebp(encodedFrames, packMeta, targetSize, { enforceAnimCap: false });
+  return { muxed, encodedFrames };
+}
+
+/**
+ * Buat Blob Stiker WebP 1:1 (Statis atau CFR Animated Full-Frame + Binary-Search Quality <= 470 KB)
  */
 export async function buildWaWebpStickerBlob({
   sourceMedia,
@@ -1217,7 +1248,7 @@ export async function buildWaWebpStickerBlob({
   const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
 
   const tierCanvas = document.createElement('canvas');
-  const dirtyCanvas = document.createElement('canvas');
+  const progressiveCanvas = document.createElement('canvas');
   const stageCanvas = document.createElement('canvas');
   let masterSnapshots = [];
 
@@ -1254,11 +1285,16 @@ export async function buildWaWebpStickerBlob({
     const compressSchedule = selectVideoCompressPasses(clipDur);
     const pass1 = compressSchedule[0];
     const pass1Plan = computePassFramePlan(clipDur, pass1);
-    const masterCount = pass1Plan.targetFrames;
+    const frameCount = pass1Plan.frameCount;
+    const frameStepSec = pass1Plan.frameStepSec;
 
     const srcW = Math.max(2, sourceMedia.videoWidth || sourceMedia.naturalWidth || pass1.size);
     const srcH = Math.max(2, sourceMedia.videoHeight || sourceMedia.naturalHeight || pass1.size);
-    const stageScale = Math.min(1, Math.max(pass1.size, 320) / Math.max(srcW, srcH));
+    const stageScale = Math.min(
+      1,
+      Math.max(512, pass1.size * 2) / Math.max(2, Math.min(srcW, srcH)),
+      1280 / Math.max(srcW, srcH)
+    );
     const stageW = Math.max(16, Math.round(srcW * stageScale));
     const stageH = Math.max(16, Math.round(srcH * stageScale));
     stageCanvas.width = stageW;
@@ -1272,60 +1308,58 @@ export async function buildWaWebpStickerBlob({
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    let validNonBlankCount = 0;
-    let smoothCaptured = null;
-    if (isVideoEl && seekBase + clipDur <= videoTotalDur + 0.08) {
-      smoothCaptured = await captureSmoothVideoFrames(
-        sourceMedia,
-        seekBase,
-        Math.min(videoTotalDur, seekBase + clipDur),
-        pass1Plan.fps,
-        stageW,
-        stageH,
-        { onCaptureProgress: onProgress }
-      );
+    const relTimes = new Array(frameCount);
+    const targetSeekTimes = new Array(frameCount);
+    for (let i = 0; i < frameCount; i++) {
+      const tRel = (i + 0.5) * frameStepSec;
+      relTimes[i] = tRel;
+      targetSeekTimes[i] = videoTotalDur > 0.08
+        ? Math.min(Math.max(0, videoTotalDur - 0.025), (seekBase + (tRel % videoTotalDur)) % videoTotalDur)
+        : 0;
     }
 
-    if (smoothCaptured && smoothCaptured.length >= 2) {
-      try {
-        for (let i = 0; i < smoothCaptured.length; i++) {
-          const item = smoothCaptured[i];
-          const tRel = item.mediaTime !== undefined ? Math.max(0, item.mediaTime - seekBase) : i * pass1Plan.stepSec;
-          stageCtx.clearRect(0, 0, stageW, stageH);
-          stageCtx.drawImage(item.drawable, 0, 0, stageW, stageH);
-          if (!isCanvasBlankOrSolid(stageCtx, stageW, stageH)) {
-            validNonBlankCount++;
-          }
-          renderStickerCanvasFrame(ctx, item.drawable, { ...renderOptions, canvasSize: pass1.size }, tRel);
-          const renderedBmp = await snapshotCanvasToDrawable(canvas, pass1.size);
-          const sampleRgba = captureSmallSampleRgba(sampleCtx, sampleCanvas, renderedBmp);
-          masterSnapshots.push({ drawable: renderedBmp, durationMs: item.durationMs, sampleRgba });
-        }
-      } finally {
-        for (const item of smoothCaptured) {
-          disposeSnapshotItem(item);
-        }
+    let validNonBlankCount = 0;
+    if (isVideoEl && seekBase + clipDur <= videoTotalDur + 0.08) {
+      const rvfcResult = await captureConstantFrameRateVideo(
+        sourceMedia,
+        targetSeekTimes,
+        relTimes,
+        seekBase,
+        Math.min(videoTotalDur, seekBase + clipDur),
+        frameStepSec,
+        pass1.size,
+        renderOptions,
+        stageCanvas,
+        stageCtx,
+        canvas,
+        ctx,
+        sampleCanvas,
+        sampleCtx,
+        onProgress
+      );
+      if (rvfcResult && rvfcResult.slots?.length === frameCount) {
+        masterSnapshots = rvfcResult.slots;
+        validNonBlankCount = rvfcResult.validNonBlankCount;
       }
     }
 
-    // Fallback 2: jika rVFC gagal atau semua frame kosong, ulangi via sequential seek (playbackRate = 1.0 + createImageBitmap)
-    if (!smoothCaptured || smoothCaptured.length < 2 || (isVideoEl && validNonBlankCount === 0)) {
+    // Fallback sequential seek pada titik tengah t_i bila rVFC gagal atau video di-loop ulang
+    if (masterSnapshots.length !== frameCount || (isVideoEl && validNonBlankCount === 0)) {
       for (const sItem of masterSnapshots) disposeSnapshotItem(sItem);
       masterSnapshots = [];
       validNonBlankCount = 0;
 
       if (isVideoEl) {
-        try { sourceMedia.playbackRate = 1.0; } catch {}
+        try {
+          sourceMedia.playbackRate = 1.0;
+        } catch {}
         await warmUpVideoDecoder(sourceMedia);
       }
 
-      const durations = computeZeroDriftDurations(masterCount, clipDurMs, null);
-      for (let i = 0; i < masterCount; i++) {
-        const tSec = i * pass1Plan.stepSec;
+      for (let i = 0; i < frameCount; i++) {
         let frameSource = sourceMedia;
         if (isVideoEl) {
-          const seekTime = videoTotalDur > 0.1 ? (seekBase + (tSec % videoTotalDur)) % videoTotalDur : 0;
-          await seekVideoFast(sourceMedia, seekTime);
+          await seekVideoFast(sourceMedia, targetSeekTimes[i]);
           await waitOneAnimationFrame();
           const hasImagePixels = await drawVideoFrameSafely(sourceMedia, stageCanvas, stageCtx);
           if (hasImagePixels) validNonBlankCount++;
@@ -1334,110 +1368,49 @@ export async function buildWaWebpStickerBlob({
           validNonBlankCount++;
         }
 
-        renderStickerCanvasFrame(ctx, frameSource, { ...renderOptions, canvasSize: pass1.size }, tSec);
+        renderStickerCanvasFrame(ctx, frameSource, { ...renderOptions, canvasSize: pass1.size }, relTimes[i]);
         const drawable = await snapshotCanvasToDrawable(canvas, pass1.size);
-        const sampleRgba = captureSmallSampleRgba(sampleCtx, sampleCanvas, drawable);
-        masterSnapshots.push({ drawable, durationMs: durations[i], sampleRgba });
-        onProgress?.(Math.min(48, Math.round(((i + 1) / masterCount) * 48)));
+        masterSnapshots.push({ drawable });
+        onProgress?.(Math.min(48, Math.round(((i + 1) / frameCount) * 48)));
       }
     }
 
-    // Hard Guard: batalkan pengiriman jika 100% frame video kosong/hitam polos agar tidak mengirim stiker kotak gelap
+    // Hard Guard: gagalkan jika 100% frame video kosong/hitam polos
     if (isVideoEl && validNonBlankCount === 0) {
       throw new Error(
         'Gagal membaca gambar video di perangkat ini (kemungkinan codec HEVC/10-bit HDR tidak didukung browser HP atau memori decoder penuh). Coba kompres ulang video ke MP4 H.264 standar atau tutup tab lain lalu coba lagi.'
       );
     }
 
-    // Gabungkan frame statis nyaris identik sambil mempertahankan Zero-Drift total clipDurMs
-    masterSnapshots = coalesceNearDuplicateFrames(masterSnapshots, {
-      diffThreshold: 2.2,
-      maxMergedMs: 1500
-    });
-
-    const encodeTierWithDirtyRect = async (tierItems, tierSize, quality) => {
-      tierCanvas.width = tierSize;
-      tierCanvas.height = tierSize;
-      const tierCtx = tierCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
-      tierCtx.imageSmoothingEnabled = true;
-      tierCtx.imageSmoothingQuality = 'high';
-
-      const encodedFrames = [];
-      let prevRgba = null;
-
-      for (let i = 0; i < tierItems.length; i++) {
-        const item = tierItems[i];
-        tierCtx.clearRect(0, 0, tierSize, tierSize);
-        tierCtx.drawImage(item.drawable, 0, 0, tierSize, tierSize);
-        const currRgba = new Uint8ClampedArray(tierCtx.getImageData(0, 0, tierSize, tierSize).data);
-
-        if (i === 0) {
-          const webpBytes = await canvasToWebpBytes(tierCanvas, quality);
-          encodedFrames.push({
-            webpBytes,
-            x: 0,
-            y: 0,
-            w: tierSize,
-            h: tierSize,
-            flags: 0x02,
-            durationMs: item.durationMs
-          });
-        } else {
-          const rect = computeDirtyRectBounds(prevRgba, currRgba, tierSize, tierSize, 10);
-          if (!rect.useFullFrame) {
-            dirtyCanvas.width = rect.w;
-            dirtyCanvas.height = rect.h;
-            const dirtyCtx = dirtyCanvas.getContext('2d', { alpha: true });
-            dirtyCtx.imageSmoothingEnabled = true;
-            dirtyCtx.imageSmoothingQuality = 'high';
-            dirtyCtx.clearRect(0, 0, rect.w, rect.h);
-            dirtyCtx.drawImage(tierCanvas, rect.x, rect.y, rect.w, rect.h, 0, 0, rect.w, rect.h);
-            const webpBytes = await canvasToWebpBytes(dirtyCanvas, quality);
-            encodedFrames.push({
-              webpBytes,
-              x: rect.x,
-              y: rect.y,
-              w: rect.w,
-              h: rect.h,
-              flags: 0x02,
-              durationMs: item.durationMs
-            });
-          } else {
-            const webpBytes = await canvasToWebpBytes(tierCanvas, quality);
-            encodedFrames.push({
-              webpBytes,
-              x: 0,
-              y: 0,
-              w: tierSize,
-              h: tierSize,
-              flags: 0x02,
-              durationMs: item.durationMs
-            });
-          }
-        }
-        prevRgba = currRgba;
-      }
-
-      const muxed = muxAnimatedWebp(encodedFrames, packMeta, tierSize, { enforceAnimCap: false });
-      return { muxed, encodedFrames };
-    };
+    const uniformMasterDurations = computeZeroDriftDurations(masterSnapshots.length, clipDurMs);
+    masterSnapshots = masterSnapshots.map((item, idx) => ({
+      drawable: item.drawable,
+      durationMs: uniformMasterDurations[idx]
+    }));
 
     let finalMuxed = null;
     let lastAttemptFrames = null;
     let lastAttemptSize = pass1.size;
+    const qFloor = 0.22;
+    const qCeil = 0.80;
+    const sweetSpotMin = 445 * 1024;
+    const sweetSpotMax = 468 * 1024;
 
     for (let tIdx = 0; tIdx < compressSchedule.length; tIdx++) {
       const tier = compressSchedule[tIdx];
-      const tierItems = downsampleCoalescedSnapshots(masterSnapshots, tier.fps, clipDurMs, pass1Plan.fps);
-      const qFloor = 0.24;
-      const qCeil = 0.72;
+      const tierItems = downsampleToTierFrames(masterSnapshots, tier.fps, clipDurMs, pass1Plan.fps);
 
-      const lowProbe = await encodeTierWithDirtyRect(tierItems, tier.size, qFloor);
+      const lowProbe = await reencodeFramesToSize(tierItems, tier.size, qFloor, {
+        packMeta,
+        tierCanvas,
+        progressiveCanvas,
+        masterSize: pass1.size
+      });
       lastAttemptFrames = lowProbe.encodedFrames;
       lastAttemptSize = tier.size;
 
       if (lowProbe.muxed.byteLength > MAX_ANIMATED_WEBP_BYTES) {
-        onProgress?.(Math.min(92, 52 + (tIdx + 1) * 12));
+        onProgress?.(Math.min(92, 50 + (tIdx + 1) * 10));
         continue;
       }
 
@@ -1445,10 +1418,16 @@ export async function buildWaWebpStickerBlob({
       let lo = qFloor;
       let hi = qCeil;
 
-      for (let iter = 0; iter < 4; iter++) {
-        if (bestMuxed.byteLength >= 435 * 1024 || hi - lo < 0.03) break;
-        const mid = Number(((lo + hi) * 0.5).toFixed(2));
-        const probe = await encodeTierWithDirtyRect(tierItems, tier.size, mid);
+      for (let iter = 0; iter < 5; iter++) {
+        if (bestMuxed.byteLength >= sweetSpotMin && bestMuxed.byteLength <= sweetSpotMax) break;
+        if (hi - lo < 0.015) break;
+        const mid = Number(((lo + hi) * 0.5).toFixed(3));
+        const probe = await reencodeFramesToSize(tierItems, tier.size, mid, {
+          packMeta,
+          tierCanvas,
+          progressiveCanvas,
+          masterSize: pass1.size
+        });
         if (probe.muxed.byteLength <= MAX_ANIMATED_WEBP_BYTES) {
           bestMuxed = probe.muxed;
           lo = mid;
@@ -1464,8 +1443,13 @@ export async function buildWaWebpStickerBlob({
 
     if (!finalMuxed) {
       const lastTier = compressSchedule[compressSchedule.length - 1];
-      const lastItems = downsampleCoalescedSnapshots(masterSnapshots, lastTier.fps, clipDurMs, pass1Plan.fps);
-      const emergencyLow = await encodeTierWithDirtyRect(lastItems, lastTier.size, 0.16);
+      const lastItems = downsampleToTierFrames(masterSnapshots, lastTier.fps, clipDurMs, pass1Plan.fps);
+      const emergencyLow = await reencodeFramesToSize(lastItems, lastTier.size, 0.16, {
+        packMeta,
+        tierCanvas,
+        progressiveCanvas,
+        masterSize: pass1.size
+      });
       if (emergencyLow.muxed.byteLength <= MAX_ANIMATED_WEBP_BYTES) {
         finalMuxed = emergencyLow.muxed;
       } else {
@@ -1476,14 +1460,9 @@ export async function buildWaWebpStickerBlob({
           MAX_ANIMATED_WEBP_BYTES
         );
       }
-    } else {
-      validateWaWebpBinary(finalMuxed, { expectAnimated: true });
     }
 
-    if (!finalMuxed || finalMuxed.byteLength <= 200) {
-      throw new Error('Hasil stiker WebP kosong atau gagal dikodekan.');
-    }
-
+    validateAnimatedWebpBuffer(finalMuxed);
     onProgress?.(100);
     return new Blob([finalMuxed], { type: 'image/webp' });
   } finally {
@@ -1498,8 +1477,8 @@ export async function buildWaWebpStickerBlob({
       sampleCanvas.height = 0;
       tierCanvas.width = 0;
       tierCanvas.height = 0;
-      dirtyCanvas.width = 0;
-      dirtyCanvas.height = 0;
+      progressiveCanvas.width = 0;
+      progressiveCanvas.height = 0;
       stageCanvas.width = 0;
       stageCanvas.height = 0;
     } catch {}
