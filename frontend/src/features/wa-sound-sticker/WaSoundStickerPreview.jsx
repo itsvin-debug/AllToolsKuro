@@ -139,6 +139,16 @@ export default function WaSoundStickerPreview({
     };
   }, [isVideoSource, sourceMedia, renderOptions?.motionEffect, clipDuration, drawFrame]);
 
+  const stopPreview = useCallback(() => {
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    playerRef.current?.stop();
+  }, []);
+
   // Lepas slot hardware decoder <video> pratinjau saat render/antrean aktif atau saat komponen ditutup
   useEffect(() => {
     if (!isPausedForRender) return undefined;
@@ -183,16 +193,6 @@ export default function WaSoundStickerPreview({
       if (vid.paused) vid.play().catch(() => {});
     } catch {}
   }, [isVideoSource, effectiveVideoUrl, isPausedForRender, vStart, vEnd]);
-
-  const stopPreview = useCallback(() => {
-    isPlayingRef.current = false;
-    setIsPlaying(false);
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
-    }
-    playerRef.current?.stop();
-  }, []);
 
   useEffect(() => {
     stopPreview();
