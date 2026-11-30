@@ -16,7 +16,8 @@ import {
   Globe2,
   ShieldCheck,
   Clapperboard,
-  Volume2
+  Volume2,
+  Crown
 } from 'lucide-react';
 
 /**
@@ -185,6 +186,15 @@ export const TOOLS_METADATA = [
     defaultTag: 'WA SOUND',
     staticTag: true,
     icon: Volume2
+  },
+  {
+    id: 'amPremium',
+    category: 'utility',
+    defaultName: 'AM Premium Activator',
+    defaultDesc: 'Aktifkan paket 1-Year VIP Pro Alight Motion memakai Magic Link Gmail dengan pantauan kuota harian real-time.',
+    defaultTag: 'VIP 1 TAHUN',
+    staticTag: true,
+    icon: Crown
   }
 ];
 

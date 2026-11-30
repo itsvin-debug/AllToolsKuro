@@ -17,6 +17,7 @@ import { TiktokStalkerScreen } from './features/social-stalker';
 import { WaViewOnceView } from './features/wa-vault';
 import { WaSoundStickerView } from './features/wa-sound-sticker';
 import { CodeToVideoView } from './features/code-to-video';
+import { AmPremiumView } from './features/am-premium';
 import { PngToPdfScreen } from './features/png-to-pdf';
 import { MediaCompressorScreen } from './features/media-compressor';
 import { QrStudioScreen } from './features/qr-studio';
@@ -364,6 +365,14 @@ export default function App() {
 
           {currentScreen === 'codeToVideo' && (
             <CodeToVideoView
+              onBack={() => handleNavigate('welcome')}
+              onShowToast={handleShowToast}
+              lang={settings.language || 'id'}
+            />
+          )}
+
+          {currentScreen === 'amPremium' && (
+            <AmPremiumView
               onBack={() => handleNavigate('welcome')}
               onShowToast={handleShowToast}
               lang={settings.language || 'id'}

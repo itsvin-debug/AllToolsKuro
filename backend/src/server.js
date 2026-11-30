@@ -3,17 +3,27 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import downloadRoutes from './routes/download.route.js';
-import toolsRoutes from './routes/tools.route.js';
-import resolverRoutes from './routes/resolver.route.js';
-import stalkerRoutes from './routes/stalker.route.js';
-import envGuard from './middlewares/envGuard.js';
-
-// load konfigurasi env
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Muat backend/.env lebih dulu sebelum route/middleware diimpor (mencegah hoisting ESM)
+dotenv.config({ path: path.resolve(__dirname, '../.env'), override: true });
+dotenv.config();
+
+const [
+  { default: downloadRoutes },
+  { default: toolsRoutes },
+  { default: resolverRoutes },
+  { default: stalkerRoutes },
+  { default: envGuard }
+] = await Promise.all([
+  import('./routes/download.route.js'),
+  import('./routes/tools.route.js'),
+  import('./routes/resolver.route.js'),
+  import('./routes/stalker.route.js'),
+  import('./middlewares/envGuard.js')
+]);
 
 const app = express();
 const PORT = process.env.PORT || 5001;
@@ -46,9 +56,9 @@ app.use((req, res, next) => {
 
 // settingan CORS biar frontend React kita bisa leluasa nembak API
 app.use(cors({
-  origin: '*', // ijinin akses dari domain/port mana aja (termasuk localhost vite)
+  origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Id', 'x-device-id']
 }));
 
 // middleware parsing json dan form-urlencoded dengan batas 150mb untuk upload video/foto/audio kompresi

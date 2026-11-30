@@ -632,4 +632,16 @@ router.all('/manhwa/search', async (req, res) => {
   }
 });
 
+// ==========================================
+// 10. AM PREMIUM ACTIVATOR PROXY ENDPOINT
+// ==========================================
+router.all('/am-premium', async (req, res) => {
+  try {
+    const handler = (await import('../../../api/am-premium.js')).default;
+    return handler(req, res);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Gagal memuat handler AM Premium.' });
+  }
+});
+
 export default router;
