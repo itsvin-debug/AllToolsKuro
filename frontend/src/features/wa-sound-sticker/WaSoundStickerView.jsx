@@ -179,6 +179,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
   // ─── 3. ANTREAN BATCH ───
   const [stickerQueue, setStickerQueue] = useState([]);
   const [isBatchSending, setIsBatchSending] = useState(false);
+  const [isRenderingSticker, setIsRenderingSticker] = useState(false);
   const [batchProgress, setBatchProgress] = useState(null);
   const pendingSendResolversRef = useRef(new Map());
   const activeVisualUrlRef = useRef('');
@@ -1265,44 +1266,53 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
       }
 
       pauseActiveMediaPreviews();
+      setIsRenderingSticker(true);
 
-      setStickerQueue((prev) =>
-        prev.map((it) => (it.id === item.id ? { ...it, status: 'composing', error: null } : it))
-      );
+      let res;
+      try {
+        // Beri 1 frame agar komponen preview melepas slot MediaCodec hardware Android sebelum encoding dimulai
+        await new Promise((resolve) => setTimeout(resolve, 45));
 
-      const payload = await buildStickerSendPayload({
-        item,
-        reusableMediaEl
-      });
+        setStickerQueue((prev) =>
+          prev.map((it) => (it.id === item.id ? { ...it, status: 'composing', error: null } : it))
+        );
 
-      setStickerQueue((prev) =>
-        prev.map((it) => (it.id === item.id ? { ...it, status: 'sending', error: null } : it))
-      );
-
-      const res = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingSendResolversRef.current.delete(item.id);
-          reject(new Error('Batas waktu tunggu server (45s) terlampaui.'));
-        }, 45000);
-
-        pendingSendResolversRef.current.set(item.id, {
-          resolve: (r) => {
-            clearTimeout(timer);
-            resolve(r);
-          },
-          reject: (e) => {
-            clearTimeout(timer);
-            reject(e);
-          }
+        const payload = await buildStickerSendPayload({
+          item,
+          reusableMediaEl
         });
 
-        socketRef.current.emit('send-self-sound-sticker', {
-          sessionId,
-          deviceToken,
-          deviceSecret,
-          ...payload
+        setStickerQueue((prev) =>
+          prev.map((it) => (it.id === item.id ? { ...it, status: 'sending', error: null } : it))
+        );
+
+        res = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingSendResolversRef.current.delete(item.id);
+            reject(new Error('Batas waktu tunggu server (45s) terlampaui.'));
+          }, 45000);
+
+          pendingSendResolversRef.current.set(item.id, {
+            resolve: (r) => {
+              clearTimeout(timer);
+              resolve(r);
+            },
+            reject: (e) => {
+              clearTimeout(timer);
+              reject(e);
+            }
+          });
+
+          socketRef.current.emit('send-self-sound-sticker', {
+            sessionId,
+            deviceToken,
+            deviceSecret,
+            ...payload
+          });
         });
-      });
+      } finally {
+        setIsRenderingSticker(false);
+      }
 
       setStickerQueue((prev) =>
         prev.map((it) =>
@@ -2405,6 +2415,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                 videoEndSec={videoEndSec}
                 volume={volume}
                 fadeSmooth={fadeSmooth}
+                isPausedForRender={isBatchSending || isRenderingSticker}
                 renderOptions={renderOptions}
               />
 
@@ -2671,6 +2682,7 @@ export default function WaSoundStickerView({ onBack, onShowToast }) {
                           videoEndSec={activeDraftItem.videoEndSec}
                           volume={activeDraftItem.volume ?? 1}
                           fadeSmooth={activeDraftItem.fadeSmooth !== false}
+                          isPausedForRender={isBatchSending || isRenderingSticker}
                           renderOptions={{
                             cropMode: activeDraftItem.cropMode || 'cover',
                             bgStyle: activeDraftItem.bgStyle || 'solid',

@@ -794,6 +794,104 @@ export function renderStickerCanvasFrame(ctx, sourceMedia, options = {}, tSec = 
   }
 }
 
+async function waitOneAnimationFrame() {
+  await new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 16);
+    }
+  });
+}
+
+async function warmUpVideoDecoder(videoEl) {
+  if (!videoEl || typeof videoEl.play !== 'function') return;
+  const prevMuted = videoEl.muted;
+  try {
+    videoEl.muted = true;
+    await videoEl.play().catch(() => {});
+    await waitOneAnimationFrame();
+  } finally {
+    try {
+      videoEl.pause();
+    } catch {}
+    videoEl.muted = prevMuted;
+  }
+}
+
+/**
+ * Periksa buffer RGBA 8x8 sampel: true jika seluruh sampel transparan (alpha=0) atau hitam murni.
+ */
+export function isPixelBufferBlankOrSolid(rgba, width, height) {
+  if (!rgba || !rgba.length || width <= 0 || height <= 0) return true;
+  const cols = Math.min(8, width);
+  const rows = Math.min(8, height);
+  let nonZeroAlphaCount = 0;
+  let visibleColorCount = 0;
+
+  for (let gy = 0; gy < rows; gy++) {
+    const py = Math.min(height - 1, Math.floor(((gy + 0.5) / rows) * height));
+    for (let gx = 0; gx < cols; gx++) {
+      const px = Math.min(width - 1, Math.floor(((gx + 0.5) / cols) * width));
+      const off = (py * width + px) * 4;
+      const r = rgba[off] || 0;
+      const g = rgba[off + 1] || 0;
+      const b = rgba[off + 2] || 0;
+      const a = rgba[off + 3] || 0;
+      if (a > 0) {
+        nonZeroAlphaCount++;
+        if (r > 2 || g > 2 || b > 2) {
+          visibleColorCount++;
+        }
+      }
+    }
+  }
+
+  return nonZeroAlphaCount === 0 || visibleColorCount === 0;
+}
+
+/**
+ * Periksa apakah kanvas staging transparan belum tergambar piksel video (transparan penuh atau hitam polos).
+ */
+export function isCanvasBlankOrSolid(ctx, w, h) {
+  if (!ctx || w <= 0 || h <= 0) return true;
+  try {
+    const data = ctx.getImageData(0, 0, w, h).data;
+    return isPixelBufferBlankOrSolid(data, w, h);
+  } catch {
+    return true;
+  }
+}
+
+async function drawVideoFrameSafely(video, stageCanvas, stageCtx) {
+  const sw = stageCanvas.width;
+  const sh = stageCanvas.height;
+  stageCtx.clearRect(0, 0, sw, sh);
+  stageCtx.drawImage(video, 0, 0, sw, sh);
+  if (!isCanvasBlankOrSolid(stageCtx, sw, sh)) {
+    return true;
+  }
+
+  // Fallback 1: bypass bug SurfaceTexture Chromium Android lewat createImageBitmap(video)
+  if (typeof createImageBitmap === 'function') {
+    let bmp = null;
+    try {
+      bmp = await createImageBitmap(video);
+      stageCtx.clearRect(0, 0, sw, sh);
+      stageCtx.drawImage(bmp, 0, 0, sw, sh);
+      if (!isCanvasBlankOrSolid(stageCtx, sw, sh)) {
+        return true;
+      }
+    } catch {} finally {
+      try {
+        bmp?.close?.();
+      } catch {}
+    }
+  }
+
+  return false;
+}
+
 async function canvasToWebpBytes(canvas, quality) {
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality));
   if (!blob) throw new Error('Browser gagal mengekspor kanvas ke format WebP.');
@@ -824,14 +922,14 @@ async function seekVideoFast(videoEl, targetTime, timeoutMs = 1800) {
   });
 }
 
-// Tangkap frame video mulus real-time via requestVideoFrameCallback untuk mencegah keyframe snap/duplikat
+// Tangkap frame video mentah via requestVideoFrameCallback + validasi piksel anti frame kosong/hitam
 async function captureSmoothVideoFrames(
   video,
   startSec,
   endSec,
   targetFps,
-  canvasSize,
-  drawFn,
+  stageW,
+  stageH,
   { onCaptureProgress } = {}
 ) {
   const supportsRVFC =
@@ -845,9 +943,9 @@ async function captureSmoothVideoFrames(
   const maxFrames = Math.max(2, Math.min(300, Math.round(clipDur * safeFps)));
 
   const capCanvas = document.createElement('canvas');
-  capCanvas.width = canvasSize;
-  capCanvas.height = canvasSize;
-  const capCtx = capCanvas.getContext('2d', { alpha: true });
+  capCanvas.width = stageW;
+  capCanvas.height = stageH;
+  const capCtx = capCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
   capCtx.imageSmoothingEnabled = true;
   capCtx.imageSmoothingQuality = 'high';
 
@@ -871,6 +969,7 @@ async function captureSmoothVideoFrames(
   };
 
   try {
+    await warmUpVideoDecoder(video);
     video.pause();
     video.muted = true;
     video.loop = false;
@@ -931,13 +1030,14 @@ async function captureSmoothVideoFrames(
 
         if (mTime >= nextSampleTime - 0.012 && capturedEntries.length < maxFrames) {
           try {
-            drawFn(capCtx, capCanvas, Math.max(0, mTime - startSec));
             if (typeof createImageBitmap === 'function') {
-              capturedEntries.push({ bmpPromise: createImageBitmap(capCanvas), mediaTime: mTime });
+              capturedEntries.push({ bmpPromise: createImageBitmap(video), mediaTime: mTime });
             } else {
+              capCtx.clearRect(0, 0, stageW, stageH);
+              capCtx.drawImage(video, 0, 0, stageW, stageH);
               const snap = document.createElement('canvas');
-              snap.width = canvasSize;
-              snap.height = canvasSize;
+              snap.width = stageW;
+              snap.height = stageH;
               const snapCtx = snap.getContext('2d', { alpha: true });
               snapCtx.imageSmoothingEnabled = true;
               snapCtx.imageSmoothingQuality = 'high';
@@ -975,10 +1075,23 @@ async function captureSmoothVideoFrames(
     }
 
     const resolved = [];
+    let validNonBlankFrames = 0;
     for (let i = 0; i < capturedEntries.length; i++) {
       const entry = capturedEntries[i];
       const drawable = entry.bmpPromise ? await entry.bmpPromise : entry.canvasSnap;
+      capCtx.clearRect(0, 0, stageW, stageH);
+      capCtx.drawImage(drawable, 0, 0, stageW, stageH);
+      const hasPixels = !isCanvasBlankOrSolid(capCtx, stageW, stageH);
+      if (hasPixels) validNonBlankFrames++;
       resolved.push({ drawable, mediaTime: entry.mediaTime });
+    }
+
+    // Jika driver Android gagal mengirim gambar via rVFC playback, serahkan ke Fallback 2 (sequential seek 1x)
+    if (validNonBlankFrames === 0) {
+      for (const item of resolved) {
+        disposeSnapshotItem(item);
+      }
+      return null;
     }
 
     const targetTotalMs = Math.max(20 * resolved.length, Math.round(clipDur * 1000));
@@ -1105,6 +1218,7 @@ export async function buildWaWebpStickerBlob({
 
   const tierCanvas = document.createElement('canvas');
   const dirtyCanvas = document.createElement('canvas');
+  const stageCanvas = document.createElement('canvas');
   let masterSnapshots = [];
 
   try {
@@ -1142,11 +1256,23 @@ export async function buildWaWebpStickerBlob({
     const pass1Plan = computePassFramePlan(clipDur, pass1);
     const masterCount = pass1Plan.targetFrames;
 
+    const srcW = Math.max(2, sourceMedia.videoWidth || sourceMedia.naturalWidth || pass1.size);
+    const srcH = Math.max(2, sourceMedia.videoHeight || sourceMedia.naturalHeight || pass1.size);
+    const stageScale = Math.min(1, Math.max(pass1.size, 320) / Math.max(srcW, srcH));
+    const stageW = Math.max(16, Math.round(srcW * stageScale));
+    const stageH = Math.max(16, Math.round(srcH * stageScale));
+    stageCanvas.width = stageW;
+    stageCanvas.height = stageH;
+    const stageCtx = stageCanvas.getContext('2d', { alpha: true, willReadFrequently: true });
+    stageCtx.imageSmoothingEnabled = true;
+    stageCtx.imageSmoothingQuality = 'high';
+
     canvas.width = pass1.size;
     canvas.height = pass1.size;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
+    let validNonBlankCount = 0;
     let smoothCaptured = null;
     if (isVideoEl && seekBase + clipDur <= videoTotalDur + 0.08) {
       smoothCaptured = await captureSmoothVideoFrames(
@@ -1154,39 +1280,73 @@ export async function buildWaWebpStickerBlob({
         seekBase,
         Math.min(videoTotalDur, seekBase + clipDur),
         pass1Plan.fps,
-        pass1.size,
-        (capCtx, _capCanvas, tRel) => {
-          renderStickerCanvasFrame(capCtx, sourceMedia, { ...renderOptions, canvasSize: pass1.size }, tRel);
-        },
+        stageW,
+        stageH,
         { onCaptureProgress: onProgress }
       );
     }
 
     if (smoothCaptured && smoothCaptured.length >= 2) {
-      masterSnapshots = smoothCaptured.map((item) => ({
-        drawable: item.drawable,
-        durationMs: item.durationMs,
-        sampleRgba: captureSmallSampleRgba(sampleCtx, sampleCanvas, item.drawable)
-      }));
-    } else {
-      if (isVideoEl && sourceMedia.readyState < 2) {
-        await sourceMedia.play().then(() => sourceMedia.pause()).catch(() => {});
+      try {
+        for (let i = 0; i < smoothCaptured.length; i++) {
+          const item = smoothCaptured[i];
+          const tRel = item.mediaTime !== undefined ? Math.max(0, item.mediaTime - seekBase) : i * pass1Plan.stepSec;
+          stageCtx.clearRect(0, 0, stageW, stageH);
+          stageCtx.drawImage(item.drawable, 0, 0, stageW, stageH);
+          if (!isCanvasBlankOrSolid(stageCtx, stageW, stageH)) {
+            validNonBlankCount++;
+          }
+          renderStickerCanvasFrame(ctx, item.drawable, { ...renderOptions, canvasSize: pass1.size }, tRel);
+          const renderedBmp = await snapshotCanvasToDrawable(canvas, pass1.size);
+          const sampleRgba = captureSmallSampleRgba(sampleCtx, sampleCanvas, renderedBmp);
+          masterSnapshots.push({ drawable: renderedBmp, durationMs: item.durationMs, sampleRgba });
+        }
+      } finally {
+        for (const item of smoothCaptured) {
+          disposeSnapshotItem(item);
+        }
+      }
+    }
+
+    // Fallback 2: jika rVFC gagal atau semua frame kosong, ulangi via sequential seek (playbackRate = 1.0 + createImageBitmap)
+    if (!smoothCaptured || smoothCaptured.length < 2 || (isVideoEl && validNonBlankCount === 0)) {
+      for (const sItem of masterSnapshots) disposeSnapshotItem(sItem);
+      masterSnapshots = [];
+      validNonBlankCount = 0;
+
+      if (isVideoEl) {
+        try { sourceMedia.playbackRate = 1.0; } catch {}
+        await warmUpVideoDecoder(sourceMedia);
       }
 
       const durations = computeZeroDriftDurations(masterCount, clipDurMs, null);
       for (let i = 0; i < masterCount; i++) {
         const tSec = i * pass1Plan.stepSec;
+        let frameSource = sourceMedia;
         if (isVideoEl) {
           const seekTime = videoTotalDur > 0.1 ? (seekBase + (tSec % videoTotalDur)) % videoTotalDur : 0;
           await seekVideoFast(sourceMedia, seekTime);
+          await waitOneAnimationFrame();
+          const hasImagePixels = await drawVideoFrameSafely(sourceMedia, stageCanvas, stageCtx);
+          if (hasImagePixels) validNonBlankCount++;
+          frameSource = stageCanvas;
+        } else {
+          validNonBlankCount++;
         }
 
-        renderStickerCanvasFrame(ctx, sourceMedia, { ...renderOptions, canvasSize: pass1.size }, tSec);
+        renderStickerCanvasFrame(ctx, frameSource, { ...renderOptions, canvasSize: pass1.size }, tSec);
         const drawable = await snapshotCanvasToDrawable(canvas, pass1.size);
         const sampleRgba = captureSmallSampleRgba(sampleCtx, sampleCanvas, drawable);
         masterSnapshots.push({ drawable, durationMs: durations[i], sampleRgba });
         onProgress?.(Math.min(48, Math.round(((i + 1) / masterCount) * 48)));
       }
+    }
+
+    // Hard Guard: batalkan pengiriman jika 100% frame video kosong/hitam polos agar tidak mengirim stiker kotak gelap
+    if (isVideoEl && validNonBlankCount === 0) {
+      throw new Error(
+        'Gagal membaca gambar video di perangkat ini (kemungkinan codec HEVC/10-bit HDR tidak didukung browser HP atau memori decoder penuh). Coba kompres ulang video ke MP4 H.264 standar atau tutup tab lain lalu coba lagi.'
+      );
     }
 
     // Gabungkan frame statis nyaris identik sambil mempertahankan Zero-Drift total clipDurMs
@@ -1340,6 +1500,8 @@ export async function buildWaWebpStickerBlob({
       tierCanvas.height = 0;
       dirtyCanvas.width = 0;
       dirtyCanvas.height = 0;
+      stageCanvas.width = 0;
+      stageCanvas.height = 0;
     } catch {}
   }
 }
@@ -1543,15 +1705,17 @@ function mountOffscreenVideoElement(srcUrl) {
   videoEl.crossOrigin = 'anonymous';
   videoEl.preload = 'auto';
 
+  // Wajib di dalam viewport (bukan -9999px) agar GPU compositor Chromium Android tidak men-cull SurfaceTexture
   Object.assign(videoEl.style, {
     position: 'fixed',
-    left: '-9999px',
-    top: '-9999px',
-    width: '2px',
-    height: '2px',
-    opacity: '0.001',
+    left: '0px',
+    top: '0px',
+    width: '32px',
+    height: '32px',
+    opacity: '0.01',
     pointerEvents: 'none',
-    zIndex: '-1'
+    zIndex: '-1',
+    objectFit: 'cover'
   });
 
   if (typeof document !== 'undefined' && document.body) {
@@ -1626,9 +1790,7 @@ export async function loadVideoElementSafely(fileOrBlob) {
     const videoEl = mountOffscreenVideoElement(objectUrl);
     try {
       await waitForVideoReady(videoEl, fileName, 12000);
-      if (videoEl.readyState < 2) {
-        await videoEl.play().then(() => videoEl.pause()).catch(() => {});
-      }
+      await warmUpVideoDecoder(videoEl);
       validateSourceMediaDimensions(videoEl);
       return { mediaEl: videoEl, objectUrl, isVideo: true };
     } catch (err) {

@@ -28,6 +28,7 @@ export default function WaSoundStickerPreview({
   videoEndSec = 0,
   volume = 1.0,
   fadeSmooth = true,
+  isPausedForRender = false,
   renderOptions = {}
 }) {
   const canvasRef = useRef(null);
@@ -138,8 +139,37 @@ export default function WaSoundStickerPreview({
     };
   }, [isVideoSource, sourceMedia, renderOptions?.motionEffect, clipDuration, drawFrame]);
 
+  // Lepas slot hardware decoder <video> pratinjau saat render/antrean aktif atau saat komponen ditutup
+  useEffect(() => {
+    if (!isPausedForRender) return undefined;
+    stopPreview();
+    const vid = previewVideoRef.current;
+    if (vid) {
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {}
+    }
+    return undefined;
+  }, [isPausedForRender, stopPreview]);
+
+  useEffect(() => {
+    return () => {
+      const vid = previewVideoRef.current;
+      if (vid) {
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {}
+      }
+    };
+  }, []);
+
   // Sinkronkan auto-loop video preview secara real-time saat batas [vStart, vEnd] berubah
   useEffect(() => {
+    if (isPausedForRender) return;
     const vid = previewVideoRef.current;
     if (!isVideoSource || !effectiveVideoUrl || !vid) return;
     vid.muted = true;
@@ -152,7 +182,7 @@ export default function WaSoundStickerPreview({
       }
       if (vid.paused) vid.play().catch(() => {});
     } catch {}
-  }, [isVideoSource, effectiveVideoUrl, vStart, vEnd]);
+  }, [isVideoSource, effectiveVideoUrl, isPausedForRender, vStart, vEnd]);
 
   const stopPreview = useCallback(() => {
     isPlayingRef.current = false;
@@ -346,7 +376,7 @@ export default function WaSoundStickerPreview({
             title="Ketuk stiker atau ikon pojok kiri atas untuk nyalakan/matikan suara"
             aria-label={isPlaying ? 'Matikan suara stiker' : 'Putar suara stiker'}
           >
-            {isVideoSource && effectiveVideoUrl ? (
+            {isVideoSource && effectiveVideoUrl && !isPausedForRender ? (
               <>
                 <video
                   ref={previewVideoRef}
@@ -391,6 +421,10 @@ export default function WaSoundStickerPreview({
                   </div>
                 )}
               </>
+            ) : isVideoSource && isPausedForRender ? (
+              <div className="w-full h-full flex items-center justify-center p-4 text-center text-[11px] font-black text-white bg-black/55">
+                Merakit stiker video...
+              </div>
             ) : (
               <canvas
                 ref={canvasRef}
