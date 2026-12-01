@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { getClientIp, validateRequestSecurity } from './_security.js';
 
 const DSMOTION_BASE_URL = 'https://am.dapjisync.my.id';
-const LIMIT_CACHE_TTL_MS = 20 * 1000;
+const LIMIT_CACHE_TTL_MS = 10 * 1000;
 const SEND_COOLDOWN_MS = 15 * 1000;
 const MAX_REQUEST_BYTES = 16 * 1024;
 const UPSTREAM_TIMEOUT_MS = 15 * 1000;
@@ -10,6 +10,9 @@ const UPSTREAM_RETRY_DELAY_MS = 600;
 const FALLBACK_LOCK_MS = 24 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const KEY_PREFIX = ['amk', '_'].join('');
+const KEY_PREFIX_REGEX = new RegExp(`^${KEY_PREFIX}`, 'i');
+const VALID_API_KEY_HEADER_REGEX = /^[a-zA-Z0-9_-]{12,128}$/;
 
 const ALLOWED_MAGIC_LINK_HOSTS = [
   'alight-creative.firebaseapp.com',
@@ -25,14 +28,44 @@ let globalLimitCache = {
 const deviceLockMap = new Map();
 const sendCooldownMap = new Map();
 
-function readApiKey() {
-  const apiKey = (
-    process.env.API_KEYAMPRO ||
-    process.env.DSMOTION_API_KEY ||
-    process.env.AM_PREMIUM_API_KEY ||
-    ''
-  ).trim();
-  return apiKey;
+export function resolveCleanApiKey(overrideRawEnvKey = undefined) {
+  const rawEnvKey =
+    overrideRawEnvKey !== undefined
+      ? String(overrideRawEnvKey || '')
+      : String(
+          process.env.API_KEYAMPRO ||
+          process.env.DSMOTION_API_KEY ||
+          process.env.AM_PREMIUM_API_KEY ||
+          ''
+        );
+
+  const rawTrimmed = rawEnvKey.trim();
+  const apiKey = rawEnvKey
+    .replace(/[\s\r\n\u200B-\u200D\uFEFF"']+/g, '')
+    .replace(KEY_PREFIX_REGEX, KEY_PREFIX);
+
+  if (!apiKey) {
+    return {
+      ok: false,
+      code: 'MISSING_SERVER_ENV',
+      apiKey: '',
+      rawTrimmed
+    };
+  }
+  if (!VALID_API_KEY_HEADER_REGEX.test(apiKey)) {
+    return {
+      ok: false,
+      code: 'INVALID_SERVER_ENV_FORMAT',
+      apiKey: '',
+      rawTrimmed
+    };
+  }
+  return {
+    ok: true,
+    code: null,
+    apiKey,
+    rawTrimmed
+  };
 }
 
 function applyAmHeaders(res) {
@@ -148,6 +181,14 @@ function sanitizeLimitPayload(raw) {
     ? raw.limit
     : (raw && typeof raw === 'object' ? raw : null);
   if (!src) return null;
+
+  const hasLimitField =
+    'total' in src ||
+    'free_left' in src ||
+    'free_total' in src ||
+    'paid_left' in src ||
+    'reset_at' in src;
+  if (!hasLimitField) return null;
 
   const freeLeft = Number.isFinite(Number(src.free_left)) ? Math.max(0, Number(src.free_left)) : 0;
   const freeTotal = Number.isFinite(Number(src.free_total)) ? Math.max(freeLeft, Number(src.free_total)) : 0;
@@ -301,13 +342,25 @@ async function parseJsonRequestBody(req) {
   });
 }
 
-function sanitizeSecretText(text, apiKey) {
+function redactSecret(text, secretCtx = '') {
   let clean = String(text || '').trim();
   if (!clean) return '';
-  if (apiKey && clean.includes(apiKey)) {
-    clean = clean.split(apiKey).join('[REDACTED]');
+  const candidates = Array.isArray(secretCtx) ? secretCtx : [secretCtx];
+  for (const rawCandidate of candidates) {
+    const val = String(rawCandidate || '');
+    if (val && val.length >= 4 && clean.includes(val)) {
+      clean = clean.split(val).join('[REDACTED]');
+    }
+    const trimmed = val.trim();
+    if (trimmed && trimmed.length >= 4 && clean.includes(trimmed)) {
+      clean = clean.split(trimmed).join('[REDACTED]');
+    }
   }
   return clean;
+}
+
+function sanitizeSecretText(text, secretCtx) {
+  return redactSecret(text, secretCtx);
 }
 
 function buildDsmErrorMessage(upstream, apiKey) {
@@ -364,7 +417,8 @@ function isRetryableNetworkError(err) {
   );
 }
 
-async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload = null } = {}) {
+async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload = null, redactList = [] } = {}) {
+  const secretsToRedact = redactList.length > 0 ? redactList : [apiKey];
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await fetch(`${DSMOTION_BASE_URL}${endpointPath}`, {
@@ -399,10 +453,10 @@ async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload 
       }
 
       if (!isJson) {
-        const preview = sanitizeSecretText(rawText.replace(/\s+/g, ' ').trim().slice(0, 140), apiKey);
+        const preview = redactSecret(rawText.replace(/\s+/g, ' ').trim().slice(0, 140), secretsToRedact);
         console.warn(`[AM-PREMIUM] Upstream ${endpointPath} HTTP ${response.status} non-JSON: ${preview || '(empty)'}`);
       } else if (!response.ok || parsedJson?.success === false) {
-        const msg = sanitizeSecretText(parsedJson?.message || parsedJson?.error || '', apiKey);
+        const msg = redactSecret(parsedJson?.message || parsedJson?.error || '', secretsToRedact);
         console.warn(`[AM-PREMIUM] Upstream ${endpointPath} HTTP ${response.status}: ${msg || 'no detail'}`);
       }
 
@@ -410,11 +464,11 @@ async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload 
         ok: response.ok,
         status: response.status,
         isJson,
-        rawText: sanitizeSecretText(rawText, apiKey),
+        rawText: redactSecret(rawText, secretsToRedact),
         data: parsedJson || {}
       };
     } catch (err) {
-      const errCause = sanitizeSecretText(err?.cause?.code || err?.code || err?.message || 'Unknown error', apiKey);
+      const errCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Unknown error', secretsToRedact);
       if (attempt === 0 && isRetryableNetworkError(err)) {
         console.warn(`[AM-PREMIUM] Upstream ${endpointPath} network retry (${errCause})...`);
         await new Promise((resolve) => setTimeout(resolve, UPSTREAM_RETRY_DELAY_MS));
@@ -453,6 +507,19 @@ function getActionName(req, body) {
   return req.method === 'GET' ? 'limit' : '';
 }
 
+function wantsFreshLimit(req, body) {
+  const qFresh = String(req.query?.fresh || '').trim().toLowerCase();
+  if (qFresh === '1' || qFresh === 'true') return true;
+  if (body?.fresh === true || body?.fresh === '1') return true;
+  try {
+    const parsed = new URL(req.url || '/', 'http://localhost');
+    const urlFresh = String(parsed.searchParams.get('fresh') || '').trim().toLowerCase();
+    return urlFresh === '1' || urlFresh === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export default async function handler(req, res) {
   applyAmHeaders(res);
 
@@ -482,8 +549,17 @@ export default async function handler(req, res) {
     });
   }
 
-  const apiKey = readApiKey();
-  if (!apiKey) {
+  const keyInfo = resolveCleanApiKey();
+  if (!keyInfo.ok) {
+    if (keyInfo.code === 'INVALID_SERVER_ENV_FORMAT') {
+      console.error('[AM-PREMIUM] Format API_KEYAMPRO tidak valid untuk header HTTP.');
+      return res.status(503).json({
+        success: false,
+        code: 'INVALID_SERVER_ENV_FORMAT',
+        checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
+        message: 'Format API_KEYAMPRO di server mengandung karakter tidak valid. Pastikan hanya menyalin kode kunci asli tanpa teks tambahan.'
+      });
+    }
     console.error('[AM-PREMIUM] Environment variable kunci layanan belum terbaca di server.');
     return res.status(503).json({
       success: false,
@@ -493,14 +569,17 @@ export default async function handler(req, res) {
     });
   }
 
+  const apiKey = keyInfo.apiKey;
+  const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
   const action = getActionName(req, parsedBody);
   const nowMs = Date.now();
   const identity = resolveDeviceIdentity(req, parsedBody);
+  const bypassCache = wantsFreshLimit(req, parsedBody);
 
-  // Action 1: Cek kuota global & waktu reset dengan cache 20 detik
+  // Action 1: Cek kuota global & waktu reset dengan cache 10 detik (bypass jika ?fresh=1)
   if (req.method === 'GET' || action === 'limit') {
     try {
-      if (isCacheFresh(nowMs)) {
+      if (!bypassCache && isCacheFresh(nowMs)) {
         const cached = globalLimitCache.data;
         const lockState = getDeviceLockStatus(identity, cached.limit?.reset_at, nowMs);
         return res.status(200).json({
@@ -513,7 +592,7 @@ export default async function handler(req, res) {
         });
       }
 
-      const upstream = await callUpstreamJson('/api/limit', apiKey, { method: 'GET' });
+      const upstream = await callUpstreamJson('/api/limit', apiKey, { method: 'GET', redactList: redactSecrets });
       if (!upstream.ok || !upstream.isJson || upstream.data?.success === false) {
         if (globalLimitCache.data && upstream.status === 429) {
           const fallbackCached = globalLimitCache.data;
@@ -529,11 +608,11 @@ export default async function handler(req, res) {
         }
         return res.status(upstream.status >= 400 ? upstream.status : 502).json({
           success: false,
-          message: buildDsmErrorMessage(upstream, apiKey)
+          message: buildDsmErrorMessage(upstream, redactSecrets)
         });
       }
 
-      const limit = sanitizeLimitPayload(upstream.data);
+      const limit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
       const packages = sanitizePackages(upstream.data?.packages);
       if (limit) {
         globalLimitCache = {
@@ -553,7 +632,7 @@ export default async function handler(req, res) {
         serverNow: new Date(currentTimeMs).toISOString()
       });
     } catch (err) {
-      const netCause = sanitizeSecretText(err?.cause?.code || err?.code || err?.message || 'Network error', apiKey);
+      const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
         message: `[DSM NET] Gagal menghubungi server DSMOTION (${netCause}).`
@@ -597,10 +676,11 @@ export default async function handler(req, res) {
       sendCooldownMap.set(identity.compositeKey, nowMs);
       const upstream = await callUpstreamJson('/api/send', apiKey, {
         method: 'POST',
-        payload: { gmail: cleanGmail }
+        payload: { gmail: cleanGmail },
+        redactList: redactSecrets
       });
 
-      const maybeLimit = sanitizeLimitPayload(upstream.data?.limit);
+      const maybeLimit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
       if (maybeLimit) {
         globalLimitCache = {
           data: { ...(globalLimitCache.data || {}), limit: maybeLimit },
@@ -609,7 +689,7 @@ export default async function handler(req, res) {
       }
 
       if (!upstream.ok || !upstream.isJson || upstream.data?.success === false) {
-        if (isAmEmailQuotaExceeded(upstream, apiKey)) {
+        if (isAmEmailQuotaExceeded(upstream, redactSecrets)) {
           sendCooldownMap.delete(identity.compositeKey);
           return res.status(503).json(buildAmEmailQuotaExceededBody(maybeLimit));
         }
@@ -618,7 +698,7 @@ export default async function handler(req, res) {
         }
         return res.status(upstream.status >= 400 ? upstream.status : 502).json({
           success: false,
-          message: buildDsmErrorMessage(upstream, apiKey),
+          message: buildDsmErrorMessage(upstream, redactSecrets),
           ...(maybeLimit ? { limit: maybeLimit } : {})
         });
       }
@@ -626,16 +706,16 @@ export default async function handler(req, res) {
       return res.status(200).json({
         success: true,
         email: String(upstream.data?.email || cleanGmail),
-        message: sanitizeSecretText(
+        message: redactSecret(
           upstream.data?.message || `Magic Link berhasil dikirim ke ${cleanGmail}. Cek Kotak Masuk atau folder Spam.`,
-          apiKey
+          redactSecrets
         ),
         cooldownSec: 15,
         ...(maybeLimit ? { limit: maybeLimit } : {})
       });
     } catch (err) {
       sendCooldownMap.delete(identity.compositeKey);
-      const netCause = sanitizeSecretText(err?.cause?.code || err?.code || err?.message || 'Network error', apiKey);
+      const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
         message: `[DSM NET] Gagal mengirim Magic Link ke server DSMOTION (${netCause}).`
@@ -668,10 +748,11 @@ export default async function handler(req, res) {
     try {
       const upstream = await callUpstreamJson('/api/verif', apiKey, {
         method: 'POST',
-        payload: { gmail: cleanGmail, link: cleanLink }
+        payload: { gmail: cleanGmail, link: cleanLink },
+        redactList: redactSecrets
       });
 
-      const updatedLimit = sanitizeLimitPayload(upstream.data?.limit);
+      const updatedLimit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
       if (updatedLimit) {
         globalLimitCache = {
           data: { ...(globalLimitCache.data || {}), limit: updatedLimit },
@@ -680,7 +761,7 @@ export default async function handler(req, res) {
       }
 
       if (!upstream.ok || !upstream.isJson || upstream.data?.success !== true || upstream.data?.premiumActive !== true) {
-        if (isAmEmailQuotaExceeded(upstream, apiKey)) {
+        if (isAmEmailQuotaExceeded(upstream, redactSecrets)) {
           return res.status(503).json(buildAmEmailQuotaExceededBody(updatedLimit));
         }
         const statusCode = upstream.status >= 400 ? upstream.status : 502;
@@ -688,7 +769,7 @@ export default async function handler(req, res) {
           success: false,
           authenticated: Boolean(upstream.data?.authenticated),
           premiumActive: Boolean(upstream.data?.premiumActive),
-          message: buildDsmErrorMessage(upstream, apiKey),
+          message: buildDsmErrorMessage(upstream, redactSecrets),
           ...(updatedLimit ? { limit: updatedLimit } : {})
         });
       }
@@ -705,16 +786,16 @@ export default async function handler(req, res) {
         authenticated: Boolean(upstream.data?.authenticated ?? true),
         premiumActive: true,
         userData,
-        message: sanitizeSecretText(
+        message: redactSecret(
           upstream.data?.message || 'Status Alight Motion 1-Year VIP Pro berhasil diaktifkan.',
-          apiKey
+          redactSecrets
         ),
         limit: activeLimit,
         deviceLocked: true,
         deviceUnlockAt: lockedRecord.unlockAtIso
       });
     } catch (err) {
-      const netCause = sanitizeSecretText(err?.cause?.code || err?.code || err?.message || 'Network error', apiKey);
+      const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
         message: `[DSM NET] Gagal memverifikasi Magic Link ke server DSMOTION (${netCause}).`

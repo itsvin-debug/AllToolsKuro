@@ -211,8 +211,9 @@ async function parseJsonSafe(response) {
   }
 }
 
-export async function fetchAmLimitStatus(deviceId) {
-  const response = await fetch(buildAmEndpointUrl('?action=limit'), {
+export async function fetchAmLimitStatus(deviceId, { fresh = false } = {}) {
+  const query = fresh ? '?action=limit&fresh=1' : '?action=limit';
+  const response = await fetch(buildAmEndpointUrl(query), {
     method: 'GET',
     headers: {
       'Accept': 'application/json',

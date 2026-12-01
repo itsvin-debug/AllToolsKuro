@@ -75,12 +75,12 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   }, []);
 
   const loadQuotaAndLockStatus = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, fresh = false } = {}) => {
       if (!silent) setLimitLoading(true);
       setLimitError('');
       setLimitErrorMeta(null);
       try {
-        const res = await fetchAmLimitStatus(deviceId);
+        const res = await fetchAmLimitStatus(deviceId, { fresh });
         applyServerTimeOffset(res.serverNow);
         const syncedNow = Date.now() + serverOffsetRef.current;
 
@@ -92,9 +92,10 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         setStoredActivation(activeLocal);
       } catch (err) {
         setLimitError(err.message || 'Gagal memuat status kuota server.');
-        if (err.data?.code === 'MISSING_SERVER_ENV') {
+        const errCode = err.data?.code;
+        if (errCode === 'MISSING_SERVER_ENV' || errCode === 'INVALID_SERVER_ENV_FORMAT') {
           setLimitErrorMeta({
-            code: 'MISSING_SERVER_ENV',
+            code: errCode,
             checkedVars: Array.isArray(err.data.checkedVars)
               ? err.data.checkedVars
               : ['API_KEYAMPRO', 'DSMOTION_API_KEY']
@@ -143,6 +144,30 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     loadQuotaAndLockStatus();
   }, [loadQuotaAndLockStatus]);
 
+  // Sinkronisasi kuota otomatis tiap 30 detik saat tab aktif dan ketika kembali fokus
+  useEffect(() => {
+    const syncTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadQuotaAndLockStatus({ silent: true });
+    }, 30000);
+
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadQuotaAndLockStatus({ silent: true });
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    return () => {
+      clearInterval(syncTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
+  }, [loadQuotaAndLockStatus]);
+
   useEffect(() => {
     const timer = setInterval(() => {
       setNowMs(Date.now());
@@ -161,7 +186,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     clearStoredAmActivation();
     setStoredActivation(null);
     setServerDeviceLocked(false);
-    loadQuotaAndLockStatus({ silent: true });
+    loadQuotaAndLockStatus({ silent: true, fresh: true });
   }, [quotaSummary.resetAtIso, quotaSummary.resetAtMs, quotaSummary.resetRemainingMs, loadQuotaAndLockStatus]);
 
   const normalizedGmail = normalizeGmailInput(gmail);
@@ -423,7 +448,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
 
           <button
             type="button"
-            onClick={() => loadQuotaAndLockStatus()}
+            onClick={() => loadQuotaAndLockStatus({ fresh: true })}
             disabled={limitLoading}
             aria-label="Perbarui status kuota"
             className="min-h-[44px] min-w-[44px] px-3 py-2 rounded-lg border-2 border-black bg-neutral-100 hover:bg-neutral-200 text-black font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all active:translate-x-[1px] active:translate-y-[1px] active:shadow-none shadow-[2px_2px_0px_#000000] disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black shrink-0"
@@ -449,16 +474,16 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               </div>
               <button
                 type="button"
-                onClick={() => loadQuotaAndLockStatus()}
+                onClick={() => loadQuotaAndLockStatus({ fresh: true })}
                 className="min-h-[44px] px-4 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shrink-0 shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
               >
                 Coba Muat Ulang
               </button>
             </div>
-            {limitErrorMeta?.code === 'MISSING_SERVER_ENV' && (
+            {(limitErrorMeta?.code === 'MISSING_SERVER_ENV' || limitErrorMeta?.code === 'INVALID_SERVER_ENV_FORMAT') && (
               <div className="rounded-md border border-black/30 bg-white px-3 py-2 text-[11px] font-mono text-black break-words">
                 <span className="font-black">Diagnostik ({limitErrorMeta.code}):</span>{' '}
-                Variabel diperiksa: {limitErrorMeta.checkedVars.join(', ')}. Pastikan Environment Variable aktif pada Scope Production di Vercel lalu jalankan Redeploy.
+                Variabel diperiksa: {limitErrorMeta.checkedVars.join(', ')}. Pastikan Environment Variable bersih (tanpa spasi/kutip/baris baru), aktif pada Scope Production di Vercel, lalu jalankan Redeploy.
               </div>
             )}
           </div>
