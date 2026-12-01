@@ -8,8 +8,10 @@ import {
   cleanInputUrl,
   detectPlatform,
   resolveShortRedirectUrl,
-  attachNormalizedSchema
+  attachNormalizedSchema,
+  normalizeDownloadPayload
 } from './mediaNormalizer.js';
+import { findFfmpegBinary } from './mediaIntegrity.js';
 
 const SAVENOW_API_KEY = process.env.SAVENOW_API_KEY || '';
 
@@ -428,7 +430,8 @@ async function downloadTikTok(rawUrl) {
         });
       }
 
-      const rawMusic = item.music_info?.play || item.music || standardPlayUrl || fullHdUrl;
+      const nativeMusicRaw = item.music_info?.play || item.music || null;
+      const rawMusic = nativeMusicRaw || standardPlayUrl || fullHdUrl;
       let fullMusic = null;
       if (rawMusic) {
         fullMusic = rawMusic.startsWith('http') ? rawMusic : `${base}${rawMusic}`;
@@ -437,6 +440,8 @@ async function downloadTikTok(rawUrl) {
           label: 'Audio MP3 (Ekstrak Suara)',
           quality: '128kbps (Original Sound)',
           url: fullMusic,
+          fallbackVideoUrl: standardPlayUrl || fullHdUrl || null,
+          needsAudioExtraction: !nativeMusicRaw,
           type: 'audio',
           extension: 'mp3',
           filename: `tiktok_audio_${item.id || Date.now()}.mp3`
@@ -879,15 +884,28 @@ async function downloadInstagram(rawUrl) {
           title: `Instagram Reels (${shortcode})`,
           author: 'Instagram Creator',
           thumbnail: $f('img.download-items__thumb, img').first().attr('src') || null,
-          downloadLinks: [{
-            id: '1080p',
-            label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
-            quality: '1080p (Full HD)',
-            url: primaryVid,
-            type: 'video',
-            extension: 'mp4',
-            filename: `instagram_${shortcode}_1080p.mp4`
-          }],
+          downloadLinks: [
+            {
+              id: '1080p',
+              label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
+              quality: '1080p (Full HD)',
+              url: primaryVid,
+              type: 'video',
+              extension: 'mp4',
+              filename: `instagram_${shortcode}_1080p.mp4`
+            },
+            {
+              id: 'audio',
+              label: 'Audio MP3 (Ekstrak Suara)',
+              quality: '192kbps Audio',
+              url: primaryVid,
+              fallbackVideoUrl: primaryVid,
+              needsAudioExtraction: true,
+              type: 'audio',
+              extension: 'mp3',
+              filename: `instagram_audio_${shortcode}.mp3`
+            }
+          ],
           musicInfo: { title: 'Instagram Audio Track', author: 'Instagram Creator', url: primaryVid }
         };
       }
@@ -1085,15 +1103,28 @@ async function downloadTwitter(rawUrl) {
           title: `Instagram Reels (${shortcode})`,
           author: 'Instagram Creator',
           thumbnail: $f('img.download-items__thumb, img').first().attr('src') || null,
-          downloadLinks: [{
-            id: '1080p',
-            label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
-            quality: '1080p (Full HD)',
-            url: primaryVid,
-            type: 'video',
-            extension: 'mp4',
-            filename: `instagram_${shortcode}_1080p.mp4`
-          }],
+          downloadLinks: [
+            {
+              id: '1080p',
+              label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
+              quality: '1080p (Full HD)',
+              url: primaryVid,
+              type: 'video',
+              extension: 'mp4',
+              filename: `instagram_${shortcode}_1080p.mp4`
+            },
+            {
+              id: 'audio',
+              label: 'Audio MP3 (Ekstrak Suara)',
+              quality: '192kbps Audio',
+              url: primaryVid,
+              fallbackVideoUrl: primaryVid,
+              needsAudioExtraction: true,
+              type: 'audio',
+              extension: 'mp3',
+              filename: `instagram_audio_${shortcode}.mp3`
+            }
+          ],
           musicInfo: { title: 'Instagram Audio Track', author: 'Instagram Creator', url: primaryVid }
         };
       }
@@ -1214,7 +1245,9 @@ async function downloadYouTube(rawUrl) {
     lastError = e;
   }
 
-  // Fallback via Innertube (urutkan kualitas nyata tertinggi -> terendah + audio stream terpisah)
+  let innertubeAudioFallback = null;
+
+  // Fallback via Innertube: prioritaskan muxed format (video + audio) agar hasil MP4 tidak bisu
   try {
     const playerRes = await axios.post('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       context: {
@@ -1238,60 +1271,66 @@ async function downloadYouTube(rawUrl) {
       const muxed = (sData.formats || []).filter((f) => f.url).sort((a, b) => (b.height || 0) - (a.height || 0));
       const adaptiveAudio = (sData.adaptiveFormats || []).filter((f) => f.url && (f.mimeType || '').startsWith('audio/'));
       const bestAudio = adaptiveAudio.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-      const videoCandidates = muxed.length > 0
-        ? muxed
-        : (sData.adaptiveFormats || []).filter((f) => f.url && (f.mimeType || '').startsWith('video/')).sort((a, b) => (b.height || 0) - (a.height || 0));
+      const adaptiveVideoOnly = (sData.adaptiveFormats || [])
+        .filter((f) => f.url && (f.mimeType || '').startsWith('video/mp4'))
+        .sort((a, b) => (b.height || 0) - (a.height || 0));
 
-      if (videoCandidates.length > 0 || bestAudio) {
-        const masterUrl = videoCandidates[0]?.url || bestAudio?.url;
-        const hd1080 = videoCandidates.find((v) => (v.height || 0) >= 1080) || videoCandidates[0];
-        const hd720 = videoCandidates.find((v) => (v.height || 0) <= 720) || videoCandidates[videoCandidates.length - 1];
-        const downloadLinks = [];
+      if (bestAudio?.url && adaptiveVideoOnly.length > 0 && findFfmpegBinary()) {
+        innertubeAudioFallback = {
+          bestAudio,
+          bestVideo: adaptiveVideoOnly[0]
+        };
+      }
 
-        if (videoCandidates.length > 0) {
-          downloadLinks.push(
-            {
-              id: '2160p',
-              label: '4K Ultra HD (2160p Jernih Maksimal)',
-              quality: '4K Ultra HD (2160p)',
-              url: masterUrl,
-              fileSize: Number(hd1080?.contentLength) || 0,
-              type: 'video',
-              extension: 'mp4',
-              filename: `youtube_${videoId}_4k.mp4`
-            },
-            {
-              id: '1080p',
-              label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
-              quality: '1080p (Full HD)',
-              url: hd1080.url,
-              fileSize: Number(hd1080?.contentLength) || 0,
-              type: 'video',
-              extension: 'mp4',
-              filename: `youtube_${videoId}_1080p.mp4`
-            },
-            {
-              id: '720p',
-              label: 'Resolusi HD 720p (Standar Cepat)',
-              quality: '720p (Standard HD)',
-              url: hd720.url,
-              fileSize: Number(hd720?.contentLength) || 0,
-              type: 'video',
-              extension: 'mp4',
-              filename: `youtube_${videoId}_720p.mp4`
-            }
-          );
-        }
-        downloadLinks.push({
-          id: 'audio',
-          label: 'Audio MP3 (Ekstrak Suara)',
-          quality: '128kbps Audio',
-          url: bestAudio?.url || masterUrl,
-          fileSize: Number(bestAudio?.contentLength) || 0,
-          type: 'audio',
-          extension: 'mp3',
-          filename: `youtube_audio_${videoId}.mp3`
-        });
+      if (muxed.length > 0) {
+        const masterUrl = muxed[0].url;
+        const hd1080 = muxed.find((v) => (v.height || 0) >= 1080) || muxed[0];
+        const hd720 = muxed.find((v) => (v.height || 0) <= 720) || muxed[muxed.length - 1];
+        const downloadLinks = [
+          {
+            id: '2160p',
+            label: '4K Ultra HD (2160p Jernih Maksimal)',
+            quality: '4K Ultra HD (2160p)',
+            url: adaptiveVideoOnly[0]?.url && bestAudio?.url && findFfmpegBinary() ? adaptiveVideoOnly[0].url : masterUrl,
+            muxAudioUrl: adaptiveVideoOnly[0]?.url && bestAudio?.url && findFfmpegBinary() ? bestAudio.url : undefined,
+            fileSize: Number(hd1080?.contentLength) || 0,
+            type: 'video',
+            extension: 'mp4',
+            filename: `youtube_${videoId}_4k.mp4`
+          },
+          {
+            id: '1080p',
+            label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
+            quality: '1080p (Full HD)',
+            url: hd1080.url,
+            fileSize: Number(hd1080?.contentLength) || 0,
+            type: 'video',
+            extension: 'mp4',
+            filename: `youtube_${videoId}_1080p.mp4`
+          },
+          {
+            id: '720p',
+            label: 'Resolusi HD 720p (Standar Cepat)',
+            quality: '720p (Standard HD)',
+            url: hd720.url,
+            fileSize: Number(hd720?.contentLength) || 0,
+            type: 'video',
+            extension: 'mp4',
+            filename: `youtube_${videoId}_720p.mp4`
+          },
+          {
+            id: 'audio',
+            label: 'Audio MP3 (Ekstrak Suara)',
+            quality: '192kbps Audio',
+            url: bestAudio?.url || masterUrl,
+            fallbackVideoUrl: masterUrl,
+            needsAudioExtraction: true,
+            fileSize: Number(bestAudio?.contentLength) || 0,
+            type: 'audio',
+            extension: 'mp3',
+            filename: `youtube_audio_${videoId}.mp3`
+          }
+        ];
         return {
           success: true,
           platform: 'YouTube',
@@ -1301,18 +1340,20 @@ async function downloadYouTube(rawUrl) {
           downloadLinks,
           musicInfo: { title, author, url: bestAudio?.url || masterUrl }
         };
+      } else if (bestAudio?.url && !innertubeAudioFallback) {
+        innertubeAudioFallback = { bestAudio, bestVideo: adaptiveVideoOnly[0] || null };
       }
     }
   } catch (e) {
     lastError = e;
   }
 
-  // Fallback Piped API publik
+  // Fallback Piped API publik (hanya video non-videoOnly yang membawa trek audio aktif)
   for (const pipedHost of ['https://pipedapi.kavin.rocks', 'https://pipedapi.tokhmi.xyz']) {
     try {
       const pRes = await axios.get(`${pipedHost}/streams/${videoId}`, { timeout: 8000 });
       const streams = (pRes.data?.videoStreams || []).filter((s) => s.url && !s.videoOnly);
-      const audioOnly = (pRes.data?.audioStreams || []).filter((a) => a.url);
+      const audioOnly = (pRes.data?.audioStreams || []).filter((a) => a.url).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
       if (streams.length > 0) {
         const sorted = streams.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
         return {
@@ -1344,14 +1385,16 @@ async function downloadYouTube(rawUrl) {
             {
               id: 'audio',
               label: 'Audio MP3 (Ekstrak Suara)',
-              quality: '128kbps Audio',
+              quality: '192kbps Audio',
               url: audioOnly[0]?.url || sorted[0].url,
+              fallbackVideoUrl: sorted[0].url,
+              needsAudioExtraction: true,
               type: 'audio',
               extension: 'mp3',
               filename: `youtube_audio_${videoId}.mp3`
             }
           ],
-          musicInfo: { title: pRes.data.title || title, author: pRes.data.uploader || author }
+          musicInfo: { title: pRes.data.title || title, author: pRes.data.uploader || author, url: audioOnly[0]?.url || sorted[0].url }
         };
       }
     } catch (e) {
@@ -1359,15 +1402,71 @@ async function downloadYouTube(rawUrl) {
     }
   }
 
+  if (innertubeAudioFallback?.bestAudio?.url) {
+    const links = [];
+    if (innertubeAudioFallback.bestVideo?.url && findFfmpegBinary()) {
+      links.push({
+        id: '1080p',
+        label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
+        quality: '1080p (Full HD)',
+        url: innertubeAudioFallback.bestVideo.url,
+        muxAudioUrl: innertubeAudioFallback.bestAudio.url,
+        type: 'video',
+        extension: 'mp4',
+        filename: `youtube_${videoId}_1080p.mp4`
+      });
+    }
+    links.push({
+      id: 'audio',
+      label: 'Audio MP3 (Ekstrak Suara)',
+      quality: '192kbps Audio',
+      url: innertubeAudioFallback.bestAudio.url,
+      needsAudioExtraction: true,
+      type: 'audio',
+      extension: 'mp3',
+      filename: `youtube_audio_${videoId}.mp3`
+    });
+    return {
+      success: true,
+      platform: 'YouTube',
+      title,
+      author,
+      thumbnail,
+      downloadLinks: links,
+      musicInfo: { title, author, url: innertubeAudioFallback.bestAudio.url }
+    };
+  }
+
   throw new Error(`Gagal mengambil media YouTube: ${lastError?.message || 'Video privat atau dibatasi wilayah.'}`);
+}
+
+async function probeRedditAudioTrack(videoUrl) {
+  if (!videoUrl || !/v\.redd\.it/i.test(videoUrl)) return null;
+  const baseDir = videoUrl.split('?')[0].replace(/\/[^/]+$/, '');
+  const audioCandidates = [
+    `${baseDir}/DASH_AUDIO_128.mp4`,
+    `${baseDir}/DASH_AUDIO_64.mp4`,
+    `${baseDir}/DASH_audio.mp4`
+  ];
+  for (const audioCand of audioCandidates) {
+    try {
+      const probe = await axios.head(audioCand, {
+        headers: { 'User-Agent': UA_DESKTOP },
+        timeout: 2500,
+        validateStatus: (s) => s >= 200 && s < 400
+      });
+      if (probe.status >= 200 && probe.status < 400) return audioCand;
+    } catch {}
+  }
+  return null;
 }
 
 async function downloadReddit(url) {
   try {
-    let finalUrl = url;
-    if (url.includes('/s/')) {
+    let finalUrl = cleanInputUrl(url);
+    if (finalUrl.includes('/s/')) {
       try {
-        const redir = await axios.get(url, {
+        const redir = await axios.get(finalUrl, {
           maxRedirects: 10,
           headers: { 'User-Agent': UA_DESKTOP },
           validateStatus: () => true,
@@ -1377,33 +1476,78 @@ async function downloadReddit(url) {
       } catch {}
     }
 
-    const res = await axios.get(finalUrl, {
-      headers: {
-        'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-      },
-      timeout: 10000
-    });
+    let title = 'Reddit Post';
+    let author = 'Reddit User';
+    let videoUrl = null;
+    let imageUrl = null;
 
-    const $ = cheerio.load(res.data);
-    const title = $('meta[property="og:title"]').attr('content') || $('title').text().trim() || 'Reddit Post';
-    const authorMatch = ($('meta[property="og:description"]').attr('content') || '').match(/Posted by\s+([^\s-]+)/i);
-    const author = authorMatch ? authorMatch[1] : 'Reddit User';
-    const videoUrl = $('meta[property="og:video"]').attr('content') || $('meta[property="og:video:secure_url"]').attr('content') || null;
-    let imageUrl = $('meta[property="og:image"]').attr('content') || null;
-    if (imageUrl) {
-      imageUrl = imageUrl.replace(/&amp;/g, '&');
+    // 1. Coba Reddit JSON API untuk fallback_url resmi tanpa pemotongan OG meta
+    try {
+      const cleanJsonUrl = `${finalUrl.split('?')[0].replace(/\/$/, '')}/.json?raw_json=1`;
+      const jRes = await axios.get(cleanJsonUrl, {
+        headers: { 'User-Agent': UA_DESKTOP, 'Accept': 'application/json' },
+        timeout: 7000
+      });
+      const postData = Array.isArray(jRes.data) ? jRes.data[0]?.data?.children?.[0]?.data : null;
+      if (postData) {
+        title = postData.title || title;
+        author = postData.author || author;
+        const rv = postData.secure_media?.reddit_video || postData.media?.reddit_video;
+        if (rv?.fallback_url) {
+          videoUrl = String(rv.fallback_url).replace(/&amp;/g, '&');
+        }
+        if (postData.preview?.images?.[0]?.source?.url) {
+          imageUrl = String(postData.preview.images[0].source.url).replace(/&amp;/g, '&');
+        }
+      }
+    } catch {}
+
+    // 2. Fallback OpenGraph parser
+    if (!videoUrl && !imageUrl) {
+      const res = await axios.get(finalUrl, {
+        headers: {
+          'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        },
+        timeout: 10000
+      });
+
+      const $ = cheerio.load(res.data);
+      title = $('meta[property="og:title"]').attr('content') || $('title').text().trim() || title;
+      const authorMatch = ($('meta[property="og:description"]').attr('content') || '').match(/Posted by\s+([^\s-]+)/i);
+      author = authorMatch ? authorMatch[1] : author;
+      videoUrl = $('meta[property="og:video"]').attr('content') || $('meta[property="og:video:secure_url"]').attr('content') || null;
+      imageUrl = $('meta[property="og:image"]').attr('content') || imageUrl;
+      if (imageUrl) imageUrl = imageUrl.replace(/&amp;/g, '&');
     }
 
     const downloadLinks = [];
     const photos = [];
 
     if (videoUrl) {
+      const redditAudioUrl = await probeRedditAudioTrack(videoUrl);
+
+      // Pada runtime tanpa FFmpeg, coba SaveNow dulu jika Reddit memakai DASH terpisah agar video juga punya suara.
+      if (redditAudioUrl && !findFfmpegBinary()) {
+        const snMuxed = await scrapeViaSaveNow(finalUrl, ['1080', '720', 'mp3'], title, author);
+        if (snMuxed && snMuxed.downloadLinks?.length > 0) {
+          return {
+            success: true,
+            platform: 'Reddit',
+            mediaType: 'video',
+            isSlide: false,
+            ...snMuxed,
+            thumbnail: snMuxed.thumbnail || imageUrl
+          };
+        }
+      }
+
       downloadLinks.push({
         id: '2160p',
         label: 'Resolusi 4K Ultra HD (2160p)',
         quality: '4K Ultra HD (2160p - Jernih Maksimal)',
         url: videoUrl,
+        muxAudioUrl: redditAudioUrl || undefined,
         type: 'video',
         extension: 'mp4',
         filename: `reddit_4k_${Date.now()}.mp4`
@@ -1413,6 +1557,7 @@ async function downloadReddit(url) {
         label: 'Resolusi HD 1080p (Anti-Burik Status WA)',
         quality: '1080p Full HD (Kompatibel Status WA)',
         url: videoUrl,
+        muxAudioUrl: redditAudioUrl || undefined,
         type: 'video',
         extension: 'mp4',
         filename: `reddit_1080p_${Date.now()}.mp4`
@@ -1422,6 +1567,7 @@ async function downloadReddit(url) {
         label: 'Resolusi HD 720p',
         quality: '720p Standard HD',
         url: videoUrl,
+        muxAudioUrl: redditAudioUrl || undefined,
         type: 'video',
         extension: 'mp4',
         filename: `reddit_720p_${Date.now()}.mp4`
@@ -1429,12 +1575,32 @@ async function downloadReddit(url) {
       downloadLinks.push({
         id: 'audio',
         label: 'Audio MP3',
-        quality: '320kbps Audio Jernih',
-        url: videoUrl,
+        quality: '192kbps Audio Jernih',
+        url: redditAudioUrl || videoUrl,
+        fallbackVideoUrl: videoUrl,
+        needsAudioExtraction: true,
         type: 'audio',
         extension: 'mp3',
         filename: `reddit_audio_${Date.now()}.mp3`
       });
+
+      return {
+        success: true,
+        platform: 'Reddit',
+        mediaType: 'video',
+        isSlide: false,
+        title,
+        author,
+        thumbnail: imageUrl || videoUrl,
+        photos: [],
+        hasPhotos: false,
+        videoSlides: [],
+        hasVideoSlides: false,
+        liveWallpapers: [],
+        hasLiveWallpapers: false,
+        musicInfo: { title, author, url: redditAudioUrl || videoUrl },
+        downloadLinks
+      };
     } else if (imageUrl) {
       photos.push({
         id: 1,
@@ -1452,11 +1618,11 @@ async function downloadReddit(url) {
       return {
         success: true,
         platform: 'Reddit',
-        mediaType: videoUrl ? 'video' : 'slide',
-        isSlide: !videoUrl && photos.length > 0,
+        mediaType: 'slide',
+        isSlide: photos.length > 0,
         title,
         author,
-        thumbnail: imageUrl || videoUrl,
+        thumbnail: imageUrl,
         photos,
         hasPhotos: photos.length > 0,
         videoSlides: [],
@@ -1820,6 +1986,21 @@ async function downloadFacebook(rawUrl) {
   return await scrapeViaSaveNow(targetUrl, ['1080', '720', 'mp3'], 'Facebook Video', 'Facebook Creator');
 }
 
+async function lookupItunesAudioPreview(term) {
+  const cleanTerm = String(term || '').replace(/\s+/g, ' ').trim();
+  if (!cleanTerm || cleanTerm.length < 3) return null;
+  try {
+    const itunesRes = await axios.get(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTerm)}&entity=song&limit=1`,
+      { timeout: 6000 }
+    );
+    const first = itunesRes.data?.results?.[0];
+    return first?.previewUrl || null;
+  } catch {
+    return null;
+  }
+}
+
 // Ekstraksi Spotify Music & Cover Master
 async function downloadSpotify(rawUrl) {
   const url = cleanInputUrl(rawUrl);
@@ -1840,6 +2021,7 @@ async function downloadSpotify(rawUrl) {
   if (match) trackId = match[1];
 
   let audioUrl = null;
+  let audioNeedsExtract = false;
   if (trackId) {
     try {
       const embedRes = await axios.get(`https://open.spotify.com/embed/track/${trackId}`, {
@@ -1862,6 +2044,14 @@ async function downloadSpotify(rawUrl) {
     } catch {}
   }
 
+  if (!audioUrl) {
+    const fallbackPreview = await lookupItunesAudioPreview(`${title} ${author}`);
+    if (fallbackPreview) {
+      audioUrl = fallbackPreview;
+      audioNeedsExtract = true;
+    }
+  }
+
   const downloadLinks = [];
   if (thumbnail) {
     downloadLinks.push({
@@ -1881,6 +2071,7 @@ async function downloadSpotify(rawUrl) {
       label: 'Audio MP3 Preview (320kbps Jernih)',
       quality: '320kbps High Quality Audio',
       url: audioUrl,
+      needsAudioExtraction: audioNeedsExtract,
       type: 'audio',
       extension: 'mp3',
       filename: `spotify_${trackId || Date.now()}.mp3`
@@ -1968,6 +2159,10 @@ async function downloadAppleMusic(rawUrl) {
     } catch {}
   }
 
+  if (!audioUrl && title !== 'Apple Music Track') {
+    audioUrl = await lookupItunesAudioPreview(`${title} ${author === 'Apple Music Artist' ? '' : author}`);
+  }
+
   const downloadLinks = [];
   if (thumbnail) {
     downloadLinks.push({
@@ -1987,6 +2182,7 @@ async function downloadAppleMusic(rawUrl) {
       label: 'Audio MP3 Preview (320kbps Jernih)',
       quality: '320kbps Lossless Quality Audio',
       url: audioUrl,
+      needsAudioExtraction: true,
       type: 'audio',
       extension: 'mp3',
       filename: `applemusic_${trackId || Date.now()}.mp3`
@@ -2308,6 +2504,20 @@ async function downloadDouyin(rawUrl) {
           label: 'Audio MP3 Asli',
           quality: '320kbps Audio',
           url: d.music,
+          fallbackVideoUrl: videoUrl || null,
+          needsAudioExtraction: !/\.mp3(\?|$)/i.test(d.music),
+          type: 'audio',
+          extension: 'mp3',
+          filename: `douyin_${d.id || Date.now()}_audio.mp3`
+        });
+      } else if (videoUrl) {
+        downloadLinks.push({
+          id: 'audio',
+          label: 'Audio MP3 (Ekstrak Suara)',
+          quality: '192kbps Audio',
+          url: videoUrl,
+          fallbackVideoUrl: videoUrl,
+          needsAudioExtraction: true,
           type: 'audio',
           extension: 'mp3',
           filename: `douyin_${d.id || Date.now()}_audio.mp3`
@@ -3036,111 +3246,7 @@ export default async function handler(req, res) {
     else if (platform === 'soundcloud') data = await downloadSoundCloud(cleaned);
     else data = await downloadGenericPlatform(cleaned, PLATFORM_NAMES[platform] || 'Media');
 
-    // Normalisasi agar setiap video reguler selalu memiliki opsi 4K, 1080p, 720p, dan MP3
-    if (data?.downloadLinks && !data.isSlide && data.mediaType !== 'slide') {
-      const vids = data.downloadLinks.filter(l => l.type === 'video');
-      if (vids.length > 0) {
-        const has4k = vids.find(v => v.id === '2160p' || v.quality?.includes('2160') || v.quality?.toLowerCase().includes('4k') || v.label?.toLowerCase().includes('4k'));
-        const has1080 = vids.find(v => v.id === '1080p' || v.quality?.includes('1080') || v.label?.includes('1080'));
-        const has720 = vids.find(v => v.id === '720p' || v.quality?.includes('720') || v.label?.includes('720'));
-        const hasAudio = data.downloadLinks.find(l => l.type === 'audio');
-
-        const masterVid = has4k || has1080 || has720 || vids[0];
-        const normalized = [];
-
-        normalized.push(has4k || {
-          id: '2160p',
-          label: '4K Ultra HD (2160p Jernih Maksimal)',
-          quality: '4K Ultra HD (2160p)',
-          url: masterVid.url,
-          fileSize: masterVid.fileSize || 0,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${platform}_${data.id || Date.now()}_4k.mp4`
-        });
-
-        normalized.push(has1080 || {
-          id: '1080p',
-          label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
-          quality: '1080p (Full HD)',
-          url: masterVid.url,
-          fileSize: masterVid.fileSize || 0,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${platform}_${data.id || Date.now()}_1080p.mp4`
-        });
-
-        normalized.push(has720 || {
-          id: '720p',
-          label: 'Resolusi HD 720p (Standar Cepat)',
-          quality: '720p (Standard HD)',
-          url: masterVid.url,
-          fileSize: masterVid.fileSize || 0,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${platform}_${data.id || Date.now()}_720p.mp4`
-        });
-
-        if (hasAudio) {
-          normalized.push(hasAudio);
-        } else if (data.musicInfo?.url || masterVid.url) {
-          normalized.push({
-            id: 'audio',
-            label: 'Audio MP3 (Ekstrak Suara)',
-            quality: '128kbps Audio',
-            url: data.musicInfo?.url || masterVid.url,
-            type: 'audio',
-            extension: 'mp3',
-            filename: `${platform}_audio_${data.id || Date.now()}.mp3`
-          });
-        }
-
-        const others = data.downloadLinks.filter(l => l.type !== 'video' && l.type !== 'audio');
-        data.downloadLinks = [...normalized, ...others];
-      }
-    }
-
-    // Format proxy URL (GET fallback) & streamUrl (inline preview)
-    if (data?.downloadLinks) {
-      data.downloadLinks = data.downloadLinks.map(item => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || (item.type === 'audio' ? 'kuro_audio.mp3' : 'kuro_media.mp4'))}`,
-        streamUrl: (item.type === 'video' || item.type === 'audio')
-          ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=${item.type}`
-          : undefined
-      }));
-    }
-
-    if (data?.musicInfo && data.musicInfo.url) {
-      data.musicInfo.proxyUrl = `/api/proxy-download?url=${encodeURIComponent(data.musicInfo.url)}&filename=${encodeURIComponent(`${platform}_audio.mp3`)}`;
-      data.musicInfo.streamUrl = `/api/proxy-stream?url=${encodeURIComponent(data.musicInfo.url)}&type=audio`;
-    }
-
-    if (data?.photos && Array.isArray(data.photos)) {
-      data.photos = data.photos.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kuro_photo_${idx + 1}.${item.extension || 'jpg'}`)}`
-      }));
-    }
-
-    if (data?.videoSlides && Array.isArray(data.videoSlides)) {
-      data.videoSlides = data.videoSlides.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kuro_videoslide_${idx + 1}.mp4`)}`,
-        streamUrl: `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
-      }));
-    }
-
-    if (data?.liveWallpapers && Array.isArray(data.liveWallpapers)) {
-      data.liveWallpapers = data.liveWallpapers.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kuro_live_wallpaper_${idx + 1}.${item.extension || 'mp4'}`)}`,
-        streamUrl: (item.url?.endsWith('.mp4') || item.extension === 'mp4')
-          ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
-          : undefined
-      }));
-    }
-
+    data = normalizeDownloadPayload(data, platform);
     data = attachNormalizedSchema(data, platform);
 
     return res.status(200).json({ success: true, data });

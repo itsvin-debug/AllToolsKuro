@@ -87,6 +87,20 @@ export async function downloadDouyin(rawUrl) {
           label: 'Audio MP3 Asli',
           quality: '320kbps Audio',
           url: d.music,
+          fallbackVideoUrl: videoUrl || null,
+          needsAudioExtraction: !/\.mp3(\?|$)/i.test(d.music),
+          type: 'audio',
+          extension: 'mp3',
+          filename: `douyin_${d.id || Date.now()}_audio.mp3`
+        });
+      } else if (videoUrl) {
+        downloadLinks.push({
+          id: 'audio',
+          label: 'Audio MP3 (Ekstrak Suara)',
+          quality: '192kbps Audio',
+          url: videoUrl,
+          fallbackVideoUrl: videoUrl,
+          needsAudioExtraction: true,
           type: 'audio',
           extension: 'mp3',
           filename: `douyin_${d.id || Date.now()}_audio.mp3`

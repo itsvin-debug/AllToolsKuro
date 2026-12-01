@@ -61,10 +61,22 @@ export async function downloadWithYtDlp(url, platformName = 'Media') {
             });
           }
 
-          // 2. Ekstraksi format video MP4
-          const videoFormats = formats.filter(f => f.url && (f.ext === 'mp4' || f.container === 'mp4' || f.vcodec !== 'none'));
-          const hd1080 = videoFormats.find(f => f.height >= 1080) || videoFormats[0] || (info.url ? { url: info.url } : null);
-          const hd720 = videoFormats.find(f => f.height >= 720 && f.height < 1080) || videoFormats[1] || hd1080;
+          // 2. Ekstraksi format video MP4 yang memiliki trek audio aktif
+          const muxedVideos = formats
+            .filter(f => f.url && f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none')
+            .sort((a, b) => (b.height || 0) - (a.height || 0));
+          const audioOnlyFormats = formats
+            .filter(f => f.url && f.vcodec === 'none' && f.acodec && f.acodec !== 'none')
+            .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0));
+          const videoOnlyFormats = formats
+            .filter(f => f.url && f.vcodec && f.vcodec !== 'none' && f.acodec === 'none')
+            .sort((a, b) => (b.height || 0) - (a.height || 0));
+
+          const hd1080 = muxedVideos.find(f => (f.height || 0) >= 1080)
+            || (videoOnlyFormats[0] && audioOnlyFormats[0] ? { ...videoOnlyFormats[0], muxAudioUrl: audioOnlyFormats[0].url } : null)
+            || muxedVideos[0]
+            || (info.url ? { url: info.url } : null);
+          const hd720 = muxedVideos.find(f => (f.height || 0) >= 720 && (f.height || 0) < 1080) || muxedVideos[0] || hd1080;
 
           if (hd1080 && hd1080.url) {
             downloadLinks.push({
@@ -72,6 +84,7 @@ export async function downloadWithYtDlp(url, platformName = 'Media') {
               label: 'Resolusi HD 1080p',
               quality: '1080p (Full HD)',
               url: hd1080.url,
+              muxAudioUrl: hd1080.muxAudioUrl,
               type: 'video',
               extension: 'mp4',
               filename: `${platformName.toLowerCase()}_${info.id || Date.now()}_1080p.mp4`
@@ -84,6 +97,7 @@ export async function downloadWithYtDlp(url, platformName = 'Media') {
               label: 'Resolusi HD 720p',
               quality: '720p (Standard HD)',
               url: hd720.url,
+              muxAudioUrl: hd720.muxAudioUrl,
               type: 'video',
               extension: 'mp4',
               filename: `${platformName.toLowerCase()}_${info.id || Date.now()}_720p.mp4`
@@ -103,19 +117,26 @@ export async function downloadWithYtDlp(url, platformName = 'Media') {
             });
           }
 
-          // 3. Ekstraksi audio jika ada
-          const audioFormat = formats.find(f => f.url && (f.acodec !== 'none' || f.audio_ext === 'mp3' || f.ext === 'mp3' || f.url.includes('.mp3')));
+          // 3. Ekstraksi stream audio murni terlebih dahulu, lalu fallback ke video bermux
+          const audioFormat =
+            audioOnlyFormats.find(f => f.ext === 'mp3' || f.audio_ext === 'mp3') ||
+            audioOnlyFormats[0] ||
+            muxedVideos[0] ||
+            null;
           let audioUrl = audioFormat ? audioFormat.url : null;
-          if (!audioUrl && info.url && (info.ext === 'mp3' || platformName === 'Bandcamp')) {
+          if (!audioUrl && info.url && (info.ext === 'mp3' || platformName === 'Bandcamp' || platformName === 'SoundCloud')) {
             audioUrl = info.url;
           }
 
           if (audioUrl) {
+            const isAlreadyMp3 = audioFormat?.ext === 'mp3' || /\.mp3(\?|$)/i.test(audioUrl);
             downloadLinks.push({
               id: 'audio',
               label: 'Audio MP3',
-              quality: '128kbps',
+              quality: '192kbps Audio',
               url: audioUrl,
+              fallbackVideoUrl: muxedVideos[0]?.url || hd1080?.url || null,
+              needsAudioExtraction: !isAlreadyMp3,
               type: 'audio',
               extension: 'mp3',
               filename: `${platformName.toLowerCase()}_audio_${info.id || Date.now()}.mp3`

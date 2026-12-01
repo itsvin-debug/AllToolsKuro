@@ -18,6 +18,8 @@ import { downloadPinterest } from '../services/pinterest.service.js';
 import { downloadBilibili } from '../services/bilibili.service.js';
 import { downloadDouyin } from '../services/douyin.service.js';
 import { downloadBandcamp } from '../services/bandcamp.service.js';
+import { attachNormalizedSchema, normalizeDownloadPayload } from '../../../server/handlers/mediaNormalizer.js';
+import proxyDownloadHandler from '../../../server/handlers/proxyDownloadHandler.js';
 
 const router = express.Router();
 
@@ -122,115 +124,21 @@ router.post('/download', async (req, res) => {
         mediaData = await downloadTerabox(detection.cleanedUrl);
         break;
 
+      case 'capcut':
+        mediaData = await downloadWithYtDlp(detection.cleanedUrl, 'CapCut');
+        break;
+
+      case 'soundcloud':
+        mediaData = await downloadWithYtDlp(detection.cleanedUrl, 'SoundCloud');
+        break;
+
       default:
         mediaData = await downloadWithYtDlp(detection.cleanedUrl, 'Media');
         break;
     }
 
-    // Normalisasi agar setiap video reguler selalu memiliki opsi 4K, 1080p, 720p, dan MP3
-    if (mediaData?.downloadLinks && !mediaData.isSlide && mediaData.mediaType !== 'slide') {
-      const vids = mediaData.downloadLinks.filter(l => l.type === 'video');
-      if (vids.length > 0) {
-        const has4k = vids.find(v => v.id === '2160p' || v.quality?.includes('2160') || v.quality?.toLowerCase().includes('4k') || v.label?.toLowerCase().includes('4k'));
-        const has1080 = vids.find(v => v.id === '1080p' || v.quality?.includes('1080') || v.label?.includes('1080'));
-        const has720 = vids.find(v => v.id === '720p' || v.quality?.includes('720') || v.label?.includes('720'));
-        const hasAudio = mediaData.downloadLinks.find(l => l.type === 'audio');
-
-        const masterVid = has4k || has1080 || has720 || vids[0];
-        const normalized = [];
-
-        normalized.push(has4k || {
-          id: '2160p',
-          label: '4K Ultra HD (2160p Jernih Maksimal)',
-          quality: '4K Ultra HD (2160p)',
-          url: masterVid.url,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${detection.platform}_${mediaData.id || Date.now()}_4k.mp4`
-        });
-
-        normalized.push(has1080 || {
-          id: '1080p',
-          label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
-          quality: '1080p (Full HD)',
-          url: masterVid.url,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${detection.platform}_${mediaData.id || Date.now()}_1080p.mp4`
-        });
-
-        normalized.push(has720 || {
-          id: '720p',
-          label: 'Resolusi HD 720p (Standar Cepat)',
-          quality: '720p (Standard HD)',
-          url: masterVid.url,
-          type: 'video',
-          extension: 'mp4',
-          filename: `${detection.platform}_${mediaData.id || Date.now()}_720p.mp4`
-        });
-
-        if (hasAudio) {
-          normalized.push(hasAudio);
-        } else if (mediaData.musicInfo?.url || masterVid.url) {
-          normalized.push({
-            id: 'audio',
-            label: 'Audio MP3 (Ekstrak Suara)',
-            quality: '128kbps Audio',
-            url: mediaData.musicInfo?.url || masterVid.url,
-            type: 'audio',
-            extension: 'mp3',
-            filename: `${detection.platform}_audio_${mediaData.id || Date.now()}.mp3`
-          });
-        }
-
-        const others = mediaData.downloadLinks.filter(l => l.type !== 'video' && l.type !== 'audio');
-        mediaData.downloadLinks = [...normalized, ...others];
-      }
-    }
-
-    // tambahkan proxyUrl & streamUrl ke setiap link agar download otomatis aman dari blokir CORS
-    if (mediaData && mediaData.downloadLinks) {
-      mediaData.downloadLinks = mediaData.downloadLinks.map((item) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || (item.type === 'audio' ? 'kaze_audio.mp3' : 'kaze_download.mp4'))}`,
-        streamUrl: (item.type === 'video' || item.type === 'audio')
-          ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=${item.type}`
-          : undefined
-      }));
-    }
-
-    if (mediaData && mediaData.musicInfo && mediaData.musicInfo.url) {
-      mediaData.musicInfo.proxyUrl = `/api/proxy-download?url=${encodeURIComponent(mediaData.musicInfo.url)}&filename=tiktok_audio.mp3`;
-      mediaData.musicInfo.streamUrl = `/api/proxy-stream?url=${encodeURIComponent(mediaData.musicInfo.url)}&type=audio`;
-    }
-
-    // tambahkan proxyUrl & streamUrl ke setiap video slide di mediaData.videoSlides
-    if (mediaData && mediaData.videoSlides && Array.isArray(mediaData.videoSlides)) {
-      mediaData.videoSlides = mediaData.videoSlides.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kaze_videoslide_${idx + 1}.mp4`)}`,
-        streamUrl: `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
-      }));
-    }
-
-    // tambahkan juga proxyUrl ke setiap foto di mediaData.photos
-    if (mediaData && mediaData.photos && Array.isArray(mediaData.photos)) {
-      mediaData.photos = mediaData.photos.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kaze_photo_${idx + 1}.jpg`)}`
-      }));
-    }
-
-    // tambahkan proxyUrl & streamUrl ke setiap live wallpaper di mediaData.liveWallpapers
-    if (mediaData && mediaData.liveWallpapers && Array.isArray(mediaData.liveWallpapers)) {
-      mediaData.liveWallpapers = mediaData.liveWallpapers.map((item, idx) => ({
-        ...item,
-        proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kaze_live_wallpaper_${idx + 1}.${item.extension || 'mp4'}`)}`,
-        streamUrl: (item.url?.endsWith('.mp4') || item.extension === 'mp4')
-          ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
-          : undefined
-      }));
-    }
+    mediaData = normalizeDownloadPayload(mediaData, detection.platform);
+    mediaData = attachNormalizedSchema(mediaData, detection.platform);
 
     return res.status(200).json({
       success: true,
@@ -325,55 +233,6 @@ router.get('/proxy-stream', async (req, res) => {
   }
 });
 
-// Endpoint Proxy Download: GET /api/proxy-download
-// Mengalirkan file video/foto langsung ke browser agar otomatis terdownload ke disk/galeri
-router.get('/proxy-download', async (req, res) => {
-  try {
-    const { url, filename } = req.query;
-
-    if (!url) {
-      return res.status(400).send('URL target tidak boleh kosong.');
-    }
-
-    const safeFilename = (filename || 'download_media.mp4').replace(/[^a-zA-Z0-9_.-]/g, '_');
-    let targetUrl = decodeURIComponent(url);
-    const referer = getRefererForUrl(targetUrl);
-
-    const headers = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-    };
-    if (referer) headers['Referer'] = referer;
-
-    // ambil stream file dari server sumber CDN
-    const response = await axios({
-      method: 'GET',
-      url: targetUrl,
-      responseType: 'stream',
-      headers,
-      timeout: 30000
-    });
-
-    // set header buat trigger download file di browser
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-    res.setHeader('Content-Type', response.headers['content-type'] || 'application/octet-stream');
-    if (response.headers['content-length']) {
-      res.setHeader('Content-Length', response.headers['content-length']);
-    }
-
-    // pipe stream langsung ke response client
-    response.data.pipe(res);
-
-  } catch (error) {
-    console.error('Error pada proxy download:', error.message);
-    if (!res.headersSent) {
-      return res.status(502).json({
-        success: false,
-        message: 'Gagal mengunduh berkas dari CDN server sumber.'
-      });
-    }
-  }
-});
+router.all('/proxy-download', (req, res) => proxyDownloadHandler(req, res));
 
 export default router;

@@ -5,6 +5,7 @@
  */
 
 import { getApiBaseUrl } from '../config/apiConfig.js';
+import { extractPlayableAudioBlob, sniffBlobMedia } from './audioExtractor.js';
 
 const REVOKE_DELAY_MS = 30000;
 
@@ -69,6 +70,16 @@ export function sanitizeFilename(name, fallbackExt = 'bin') {
   const safeStem = (stem || 'kuro_studio_file').replace(/_+$/, '').slice(0, maxStemLen) || 'kuro_studio_file';
 
   return `${safeStem}.${finalExt}`;
+}
+
+export function replaceFilenameExt(filename, newExt) {
+  const cleanExt = String(newExt || '').replace(/^\.+/, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (!cleanExt) return filename;
+  const dot = String(filename || '').lastIndexOf('.');
+  if (dot > 0 && filename.length - dot - 1 <= 8) {
+    return `${filename.slice(0, dot)}.${cleanExt}`;
+  }
+  return `${filename}.${cleanExt}`;
 }
 
 export function downloadBlob(blob, filename = 'kuro_studio_file.bin') {
@@ -277,20 +288,138 @@ async function readStreamToBlob(res, onProgress) {
   return new Blob(chunks, { type: contentType });
 }
 
+async function fetchProxyMediaBlob({
+  targetUrl,
+  fallbackUrl = '',
+  muxAudioUrl = '',
+  filename,
+  platform,
+  referer,
+  extractAudio = false,
+  allowDirectCors = true,
+  onProgress,
+  onStage
+}) {
+  const isAudioVideo = extractAudio || /\.(mp3|mp4|m4a|webm|wav)$/i.test(filename || '');
+  const urlsToTry = [targetUrl];
+  if (fallbackUrl && fallbackUrl !== targetUrl) {
+    urlsToTry.push(fallbackUrl);
+  }
+
+  let lastError = null;
+  const backupBase = getBackupBackendBaseUrl();
+
+  for (const candidateUrl of urlsToTry) {
+    if (!candidateUrl || typeof candidateUrl !== 'string') continue;
+
+    if (!extractAudio && allowDirectCors && isCorsFriendlyUrl(candidateUrl)) {
+      try {
+        onStage?.('Mengunduh langsung dari CDN...');
+        const directRes = await fetch(candidateUrl, { method: 'GET', mode: 'cors', signal: AbortSignal.timeout(15000) });
+        const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
+        if (directRes.ok && !directCt.includes('text/html')) {
+          const blob = await readStreamToBlob(directRes, onProgress);
+          const sig = await sniffBlobMedia(blob);
+          if (blob && !sig.isHtmlOrError && (!isAudioVideo || blob.size >= 4096)) {
+            return { blob, mode: 'direct-cors' };
+          }
+        }
+      } catch {}
+    }
+
+    const postTargets = ['/api/proxy-download'];
+    if (backupBase) {
+      postTargets.push(`${backupBase}/api/proxy-download`);
+    }
+
+    const payload = JSON.stringify({
+      url: candidateUrl,
+      fallbackUrl: fallbackUrl || undefined,
+      muxAudioUrl: muxAudioUrl || undefined,
+      filename,
+      platform,
+      referer,
+      format: extractAudio ? 'mp3' : undefined,
+      convertToMp3: extractAudio ? true : undefined
+    });
+
+    for (const endpoint of postTargets) {
+      try {
+        onStage?.(extractAudio ? 'Mengunduh & memverifikasi aliran audio...' : 'Mengunduh media dari server...');
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          signal: AbortSignal.timeout(60000)
+        });
+
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok) {
+          if (ct.includes('application/json')) {
+            try {
+              const errJson = await res.json();
+              lastError = errJson?.error || errJson?.message || `Server mengembalikan HTTP ${res.status}`;
+            } catch {
+              lastError = `Server mengembalikan HTTP ${res.status}`;
+            }
+          } else {
+            lastError = res.status === 413
+              ? 'Ukuran media melebihi batas serverless, mengalihkan ke server cadangan...'
+              : `Server mengembalikan HTTP ${res.status}`;
+          }
+          continue;
+        }
+
+        if (ct.includes('text/html')) {
+          lastError = 'Server mengembalikan halaman HTML, bukan berkas media. Tautan mungkin sudah kedaluwarsa.';
+          continue;
+        }
+
+        const blob = await readStreamToBlob(res, onProgress);
+        const sig = await sniffBlobMedia(blob);
+        if (sig.isHtmlOrError) {
+          lastError = 'Berkas dari server berupa HTML error, bukan media valid.';
+          continue;
+        }
+        if (!blob || (isAudioVideo && blob.size < 4096) || (!isAudioVideo && blob.size === 0)) {
+          lastError = `Berkas media terlalu kecil atau kosong (${blob?.size || 0} byte).`;
+          continue;
+        }
+
+        return {
+          blob,
+          audioMode: res.headers.get('x-audio-mode') || ''
+        };
+      } catch (err) {
+        lastError = err?.name === 'TimeoutError'
+          ? 'Koneksi unduhan habis waktu (timeout).'
+          : (err?.message || 'Gagal terhubung ke server proxy.');
+      }
+    }
+  }
+
+  throw new Error(lastError || 'Tautan unduhan kedaluwarsa atau gagal diambil. Silakan klik Proses Ulang.');
+}
+
 /**
- * downloadMediaViaProxy — Unduh media 3-lapis tahan HTTP 400/413:
- *   1. Direct CORS (khusus host ramah CORS, hemat server)
- *   2. Vercel POST /api/proxy-download (stream dengan Content-Length progress)
- *   3. Auto-fallback Render POST ${WA_BACKEND_URL}/api/proxy-download (untuk video HD > 4.5 MB)
+ * downloadMediaViaProxy — Unduh media tahan HTTP 400/413 dengan ekstraksi audio valid:
+ *   1. Direct CORS (khusus media non-transcode ramah CORS)
+ *   2. Vercel POST /api/proxy-download
+ *   3. Auto-fallback backend POST ${WA_BACKEND_URL}/api/proxy-download
+ *   4. Validasi header media + konversi client AudioContext bila serverless tidak punya FFmpeg
  */
 export async function downloadMediaViaProxy({
   url,
+  fallbackUrl = '',
+  muxAudioUrl = '',
   filename = 'kuro-media',
   platform = '',
   referer = '',
+  extractAudio = false,
   allowDirectCors = true,
   onLoading,
   onProgress,
+  onStage,
   onError
 } = {}) {
   if (!url || typeof url !== 'string' || !url.trim()) {
@@ -310,94 +439,48 @@ export async function downloadMediaViaProxy({
   }
 
   const urlExtMatch = targetUrl.split('?')[0].split('#')[0].match(/\.([a-zA-Z0-9]{2,8})$/);
-  const fallbackExt = urlExtMatch ? urlExtMatch[1].toLowerCase() : 'mp4';
-  const safeName = sanitizeFilename(filename, fallbackExt);
+  const fallbackExt = extractAudio ? 'mp3' : (urlExtMatch ? urlExtMatch[1].toLowerCase() : 'mp4');
+  let safeName = sanitizeFilename(filename, fallbackExt);
 
   onLoading?.(true);
   onProgress?.({ percent: 8, loadedBytes: 0, totalBytes: 0 });
 
-  let lastError = null;
+  try {
+    const { blob } = await fetchProxyMediaBlob({
+      targetUrl,
+      fallbackUrl,
+      muxAudioUrl,
+      filename: safeName,
+      platform,
+      referer,
+      extractAudio,
+      allowDirectCors,
+      onProgress,
+      onStage
+    });
 
-  // Lapis 1: Direct CORS cepat khusus domain ramah CORS
-  if (allowDirectCors && isCorsFriendlyUrl(targetUrl)) {
-    try {
-      const directRes = await fetch(targetUrl, { method: 'GET', mode: 'cors', signal: AbortSignal.timeout(15000) });
-      const directCt = (directRes.headers.get('content-type') || '').toLowerCase();
-      if (directRes.ok && !directCt.includes('text/html')) {
-        const blob = await readStreamToBlob(directRes, onProgress);
-        if (blob && blob.size > 0) {
-          onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
-          onLoading?.(false);
-          return downloadBlob(blob, safeName);
-        }
-      }
-    } catch {}
-  }
+    let finalBlob = blob;
+    let extractedMeta = null;
 
-  // Susun Lapis 2 (Vercel POST) + Lapis 3 (Render Backend POST fallback)
-  const postTargets = ['/api/proxy-download'];
-  const backupBase = getBackupBackendBaseUrl();
-  if (backupBase) {
-    postTargets.push(`${backupBase}/api/proxy-download`);
-  }
-
-  const payload = JSON.stringify({
-    url: targetUrl,
-    filename: safeName,
-    platform,
-    referer
-  });
-
-  for (const endpoint of postTargets) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-        signal: AbortSignal.timeout(45000)
-      });
-
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-
-      if (!res.ok) {
-        if (ct.includes('application/json')) {
-          try {
-            const errJson = await res.json();
-            lastError = errJson?.error || errJson?.message || `Server mengembalikan HTTP ${res.status}`;
-          } catch {
-            lastError = `Server mengembalikan HTTP ${res.status}`;
-          }
-        } else {
-          lastError = res.status === 413
-            ? 'Ukuran video melebihi batas serverless, mengalihkan ke jalur streaming cadangan...'
-            : `Server mengembalikan HTTP ${res.status}`;
-        }
-        continue;
-      }
-
-      if (ct.includes('text/html')) {
-        lastError = 'Server mengembalikan halaman HTML, bukan berkas media. Tautan mungkin sudah kedaluwarsa.';
-        continue;
-      }
-
-      const blob = await readStreamToBlob(res, onProgress);
-      if (!blob || blob.size === 0) {
-        lastError = 'Berkas yang diterima kosong (0 byte).';
-        continue;
-      }
-
-      onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
-      onLoading?.(false);
-      return downloadBlob(blob, safeName);
-    } catch (err) {
-      lastError = err?.name === 'TimeoutError'
-        ? 'Koneksi unduhan habis waktu (timeout).'
-        : (err?.message || 'Gagal terhubung ke server proxy.');
+    if (extractAudio) {
+      onProgress?.({ percent: 94, loadedBytes: blob.size, totalBytes: blob.size });
+      const extracted = await extractPlayableAudioBlob(blob, onStage);
+      finalBlob = extracted.blob;
+      safeName = replaceFilenameExt(safeName, extracted.ext);
+      extractedMeta = extracted;
     }
-  }
 
-  onLoading?.(false);
-  const finalMsg = lastError || 'Tautan unduhan kedaluwarsa atau gagal diambil. Silakan klik Proses Ulang.';
-  onError?.(finalMsg);
-  throw new Error(finalMsg);
+    onProgress?.({ percent: 100, loadedBytes: finalBlob.size, totalBytes: finalBlob.size });
+    onLoading?.(false);
+    const saved = downloadBlob(finalBlob, safeName);
+    return {
+      ...saved,
+      ...(extractedMeta ? { extractedExt: extractedMeta.ext, extractionMode: extractedMeta.mode } : {})
+    };
+  } catch (err) {
+    onLoading?.(false);
+    const finalMsg = err?.message || 'Tautan unduhan kedaluwarsa atau gagal diambil. Silakan klik Proses Ulang.';
+    onError?.(finalMsg);
+    throw err;
+  }
 }

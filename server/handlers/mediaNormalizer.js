@@ -250,6 +250,8 @@ export function attachNormalizedSchema(data, canonicalPlatform) {
     format: String(a.extension || 'mp3').toLowerCase(),
     mimeType: inferMimeFromFormat(a.extension || 'mp3'),
     url: a.url,
+    fallbackVideoUrl: a.fallbackVideoUrl || null,
+    needsAudioExtraction: Boolean(a.needsAudioExtraction),
     fileSize: Number(a.fileSize) || 0
   }));
 
@@ -263,4 +265,187 @@ export function attachNormalizedSchema(data, canonicalPlatform) {
     slides,
     audioVariants
   };
+}
+
+function buildAudioProxyUrl(item, platform) {
+  const filename = item.filename || `${platform}_audio.mp3`;
+  const params = new URLSearchParams({
+    url: item.url,
+    filename,
+    format: 'mp3',
+    convertToMp3: '1',
+    platform: String(platform || '')
+  });
+  if (item.fallbackVideoUrl && item.fallbackVideoUrl !== item.url) {
+    params.set('fallbackUrl', item.fallbackVideoUrl);
+  }
+  return `/api/proxy-download?${params.toString()}`;
+}
+
+function buildMediaProxyUrl(item, fallbackName, platform) {
+  const params = new URLSearchParams({
+    url: item.url,
+    filename: item.filename || fallbackName,
+    platform: String(platform || '')
+  });
+  if (item.muxAudioUrl) {
+    params.set('muxAudioUrl', item.muxAudioUrl);
+  }
+  return `/api/proxy-download?${params.toString()}`;
+}
+
+/**
+ * Normalizes video quality options, authentic audio extraction links, and proxy URLs across all 18 platforms.
+ */
+export function normalizeDownloadPayload(rawData, platform) {
+  if (!rawData || typeof rawData !== 'object') return rawData;
+  const data = { ...rawData };
+  const safePlatform = String(platform || data.platform || 'media').toLowerCase();
+
+  const existingVideoSlides = Array.isArray(data.videoSlides) ? data.videoSlides : [];
+  const allLinks = Array.isArray(data.downloadLinks) ? data.downloadLinks : [];
+  const rawVideos = allLinks.filter((l) => l.type === 'video' && !String(l.id || '').includes('slide'));
+
+  if (allLinks.length > 0 && !data.isSlide && data.mediaType !== 'slide' && rawVideos.length > 0) {
+    const has4k = rawVideos.find((v) => v.id === '2160p' || v.quality?.includes('2160') || v.quality?.toLowerCase().includes('4k') || v.label?.toLowerCase().includes('4k'));
+    const has1080 = rawVideos.find((v) => v.id === '1080p' || v.quality?.includes('1080') || v.label?.includes('1080'));
+    const has720 = rawVideos.find((v) => v.id === '720p' || v.quality?.includes('720') || v.label?.includes('720'));
+    const hasAudio = allLinks.find((l) => l.type === 'audio');
+
+    const masterVid = has4k || has1080 || has720 || rawVideos[0];
+    const normalized = [];
+
+    normalized.push(has4k || {
+      id: '2160p',
+      label: '4K Ultra HD (2160p Jernih Maksimal)',
+      quality: '4K Ultra HD (2160p)',
+      url: masterVid.url,
+      muxAudioUrl: masterVid.muxAudioUrl,
+      fileSize: masterVid.fileSize || 0,
+      type: 'video',
+      extension: 'mp4',
+      filename: `${safePlatform}_${data.id || Date.now()}_4k.mp4`
+    });
+
+    normalized.push(has1080 || {
+      id: '1080p',
+      label: 'Resolusi HD 1080p (Status WA Anti-Burik)',
+      quality: '1080p (Full HD)',
+      url: masterVid.url,
+      muxAudioUrl: masterVid.muxAudioUrl,
+      fileSize: masterVid.fileSize || 0,
+      type: 'video',
+      extension: 'mp4',
+      filename: `${safePlatform}_${data.id || Date.now()}_1080p.mp4`
+    });
+
+    normalized.push(has720 || {
+      id: '720p',
+      label: 'Resolusi HD 720p (Standar Cepat)',
+      quality: '720p (Standard HD)',
+      url: masterVid.url,
+      muxAudioUrl: masterVid.muxAudioUrl,
+      fileSize: masterVid.fileSize || 0,
+      type: 'video',
+      extension: 'mp4',
+      filename: `${safePlatform}_${data.id || Date.now()}_720p.mp4`
+    });
+
+    if (hasAudio) {
+      normalized.push(hasAudio);
+    } else if (data.musicInfo?.url || masterVid.url) {
+      normalized.push({
+        id: 'audio',
+        label: 'Audio MP3 (Ekstrak Suara)',
+        quality: '192kbps Audio',
+        url: data.musicInfo?.url || masterVid.url,
+        fallbackVideoUrl: masterVid.url,
+        needsAudioExtraction: true,
+        type: 'audio',
+        extension: 'mp3',
+        filename: `${safePlatform}_audio_${data.id || Date.now()}.mp3`
+      });
+    }
+
+    const others = allLinks.filter((l) => l.type !== 'video' && l.type !== 'audio');
+    data.downloadLinks = [...normalized, ...others];
+  }
+
+  const fallbackVideoCandidate =
+    rawVideos.find((v) => !v.videoOnly)?.url ||
+    rawVideos[0]?.url ||
+    existingVideoSlides[0]?.url ||
+    null;
+
+  if (Array.isArray(data.downloadLinks)) {
+    data.downloadLinks = data.downloadLinks.map((item) => {
+      if (!item || !item.url) return item;
+      if (item.type === 'audio') {
+        const cleanUrlPath = String(item.url).split('?')[0].toLowerCase();
+        const needsExtract =
+          item.needsAudioExtraction !== undefined
+            ? Boolean(item.needsAudioExtraction)
+            : item.url === fallbackVideoCandidate || !cleanUrlPath.endsWith('.mp3');
+        const nextItem = {
+          ...item,
+          fallbackVideoUrl: item.fallbackVideoUrl || (fallbackVideoCandidate !== item.url ? fallbackVideoCandidate : null),
+          needsAudioExtraction: needsExtract
+        };
+        return {
+          ...nextItem,
+          proxyUrl: buildAudioProxyUrl(nextItem, safePlatform),
+          streamUrl: `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=audio`
+        };
+      }
+
+      return {
+        ...item,
+        proxyUrl: buildMediaProxyUrl(item, 'kuro_media.mp4', safePlatform),
+        streamUrl: item.type === 'video'
+          ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
+          : undefined
+      };
+    });
+  }
+
+  if (data.musicInfo && data.musicInfo.url) {
+    const cleanMusicPath = String(data.musicInfo.url).split('?')[0].toLowerCase();
+    data.musicInfo = {
+      ...data.musicInfo,
+      fallbackVideoUrl: data.musicInfo.fallbackVideoUrl || fallbackVideoCandidate,
+      needsAudioExtraction: !cleanMusicPath.endsWith('.mp3'),
+      proxyUrl: buildAudioProxyUrl(
+        { url: data.musicInfo.url, filename: `${safePlatform}_audio.mp3`, fallbackVideoUrl: fallbackVideoCandidate },
+        safePlatform
+      ),
+      streamUrl: `/api/proxy-stream?url=${encodeURIComponent(data.musicInfo.url)}&type=audio`
+    };
+  }
+
+  if (Array.isArray(data.photos)) {
+    data.photos = data.photos.map((item, idx) => ({
+      ...item,
+      proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kuro_photo_${idx + 1}.${item.extension || 'jpg'}`)}&platform=${encodeURIComponent(safePlatform)}`
+    }));
+  }
+
+  if (Array.isArray(data.videoSlides)) {
+    data.videoSlides = data.videoSlides.map((item, idx) => ({
+      ...item,
+      proxyUrl: buildMediaProxyUrl(item, `kuro_videoslide_${idx + 1}.mp4`, safePlatform),
+      streamUrl: `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
+    }));
+  }
+
+  if (Array.isArray(data.liveWallpapers)) {
+    data.liveWallpapers = data.liveWallpapers.map((item, idx) => ({
+      ...item,
+      proxyUrl: `/api/proxy-download?url=${encodeURIComponent(item.url)}&filename=${encodeURIComponent(item.filename || `kuro_live_wallpaper_${idx + 1}.${item.extension || 'mp4'}`)}&platform=${encodeURIComponent(safePlatform)}`,
+      streamUrl: item.url?.endsWith('.mp4') || item.extension === 'mp4'
+        ? `/api/proxy-stream?url=${encodeURIComponent(item.url)}&type=video`
+        : undefined
+    }));
+  }
+
+  return data;
 }

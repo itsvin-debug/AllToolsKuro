@@ -21,6 +21,7 @@ export async function downloadSpotify(url) {
     if (match) trackId = match[1];
 
     let audioUrl = null;
+    let audioNeedsExtract = false;
     if (trackId) {
       try {
         const embedRes = await axios.get(`https://open.spotify.com/embed/track/${trackId}`, {
@@ -47,6 +48,20 @@ export async function downloadSpotify(url) {
       }
     }
 
+    if (!audioUrl && title !== 'Spotify Track') {
+      try {
+        const itunesRes = await axios.get(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(`${title} ${author}`.trim())}&entity=song&limit=1`,
+          { timeout: 6000 }
+        );
+        const preview = itunesRes.data?.results?.[0]?.previewUrl;
+        if (preview) {
+          audioUrl = preview;
+          audioNeedsExtract = true;
+        }
+      } catch {}
+    }
+
     const downloadLinks = [];
 
     if (thumbnail) {
@@ -67,6 +82,7 @@ export async function downloadSpotify(url) {
         label: 'Audio MP3 Preview (320kbps)',
         quality: '320kbps High Quality Audio',
         url: audioUrl,
+        needsAudioExtraction: audioNeedsExtract,
         type: 'audio',
         extension: 'mp3',
         filename: `spotify_${trackId || Date.now()}.mp3`

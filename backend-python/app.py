@@ -40,149 +40,52 @@ GEMINI_API_KEY = (
     or ""
 )
 
-# Kamus data 13 fitur resmi Kuro Studio
-KURO_TOOLS = {
-    "downloader": {
-        "id": "downloader",
-        "name": "Media Downloader",
-        "element_id": "tool-downloader",
-        "keywords": [
-            "download", "downloader", "unduh", "tiktok", "instagram", "youtube", "ig", "yt", 
-            "video", "sw", "story", "status wa", "sound", "musik", "lagu tiktok", "audio tiktok",
-            "slide tiktok", "foto tiktok", "anti burik"
-        ],
-        "desc": "Media Downloader serbaguna untuk mengunduh video, foto slide album, dan audio MP3 tanpa watermark dari berbagai platform (TikTok, IG, YT, dll.) dengan kualitas hingga 4K dan optimasi 1080p Status WA Anti-Burik."
-    },
-    "jjFinder": {
-        "id": "jjFinder",
-        "name": "Cari Link JJ",
-        "element_id": "tool-jjFinder",
-        "keywords": [
-            "jj", "jedag jedug", "sound jj", "preset", "remix", "am", "alight motion", 
-            "capcut jj", "sound jedag", "jedag-jedug", "preset am", "jedug"
-        ],
-        "desc": "Fitur Cari Link JJ untuk menemukan ribuan sound jedag-jedug viral, preset Alight Motion, dan backsound tren terbaru dengan tautan langsung siap pakai."
-    },
-    "pngToPdf": {
-        "id": "pngToPdf",
-        "name": "PNG to PDF",
-        "element_id": "tool-pngToPdf",
-        "keywords": [
-            "png to pdf", "gambar ke pdf", "foto ke pdf", "convert pdf", "satukan gambar", 
-            "gabung foto jadi pdf", "jpg to pdf", "pdf foto", "bikin pdf dari foto"
-        ],
-        "desc": "Alat untuk menggabungkan banyak gambar atau foto (PNG/JPG) menjadi satu dokumen PDF berkualitas tinggi secara cepat dan teratur."
-    },
-    "linkToDoc": {
-        "id": "linkToDoc",
-        "name": "Link to PDF/PPT",
-        "element_id": "tool-linkToDoc",
-        "keywords": [
-            "link to doc", "link to pdf", "link to ppt", "scribd", "slideshare", "dokumen", 
-            "presentasi", "ekstrak dokumen", "unduh scribd", "download slideshare", "link doc"
-        ],
-        "desc": "Konverter dokumen online yang mengekstrak materi kuliah, slide presentasi, atau dokumen dari Scribd dan SlideShare menjadi file PDF atau PPT utuh langsung dari tautan web."
-    },
-    "imageToLink": {
-        "id": "imageToLink",
-        "name": "File ke Link",
-        "element_id": "tool-imageToLink",
-        "keywords": [
-            "image to link", "file ke link", "upload gambar", "hosting gambar", "url foto", 
-            "link gambar", "jadikan link", "ubah foto jadi link", "hosting foto"
-        ],
-        "desc": "Layanan hosting instan untuk mengubah file foto atau gambar lokal menjadi URL tautan web publik yang dapat langsung dibagikan ke mana saja."
-    },
-    "compressor": {
-        "id": "compressor",
-        "name": "Kompres Media HD",
-        "element_id": "tool-compressor",
-        "keywords": [
-            "kompres", "compress", "compressor", "kecilkan ukuran", "hemat memori", "video kecil", 
-            "foto kecil", "kompres video", "kompres gambar", "kecilkan file", "hemat kuota"
-        ],
-        "desc": "Pengompres media cerdas untuk merampingkan ukuran file video dan gambar secara drastis tanpa membuat tampilan visual burik atau pecah."
-    },
-    "qrStudio": {
-        "id": "qrStudio",
-        "name": "QR Code Studio",
-        "element_id": "tool-qrStudio",
-        "keywords": [
-            "qr", "qrcode", "barcode", "qr studio", "bikin qr", "kode qr", "scan", 
-            "buat barcode", "qr custom", "desain qr"
-        ],
-        "desc": "QR Code Studio bernuansa neobrutalist untuk membuat kode QR estetik dengan logo kustom, pewarnaan fleksibel, dan resolusi tajam."
-    },
-    "audioMerger": {
-        "id": "audioMerger",
-        "name": "Audio Merger",
-        "element_id": "tool-audioMerger",
-        "keywords": [
-            "audio merger", "gabung lagu", "gabung audio", "satukan musik", "merge sound", 
-            "sambung musik", "gabung mp3", "sambung lagu", "kombinasi audio"
-        ],
-        "desc": "Alat penggabung beberapa trek audio menjadi satu kesatuan alunan musik yang mulus dengan transisi yang rapi."
-    },
-    "photoStudio": {
-        "id": "photoStudio",
-        "name": "Photo Studio",
-        "element_id": "tool-photoStudio",
-        "keywords": [
-            "photo studio", "edit foto", "filter foto", "rotasi foto", "editor gambar", 
-            "efek foto", "percantik foto", "studio foto"
-        ],
-        "desc": "Studio kreasi foto untuk mempercantik foto dengan aneka filter neobrutalist, rotasi, penyesuaian kontras, dan efek artistik instan."
-    },
-    "videoStudio": {
-        "id": "videoStudio",
-        "name": "Video Studio",
-        "element_id": "tool-videoStudio",
-        "keywords": [
-            "video studio", "edit video", "filter video", "kecepatan video", "speed video", 
-            "rasio video", "studio video", "ubah rasio video"
-        ],
-        "desc": "Studio pengeditan video dengan kontrol kecepatan pemutaran, rasio aspek (9:16, 16:9, 1:1), filter warna, dan pratinjau instan."
-    },
-    "videoTrimmer": {
-        "id": "videoTrimmer",
-        "name": "Video Trimmer",
-        "element_id": "tool-videoTrimmer",
-        "keywords": [
-            "trimmer", "potong video", "cut video", "durasi video", "trim video", 
-            "pangkas video", "pangkas durasi", "cut durasi", "potong detik"
-        ],
-        "desc": "Pemotong video presisi tinggi untuk memangkas detik awal atau akhir klip video secara akurat tanpa menurunkan kualitas aslinya."
-    },
-    "bgRemover": {
-        "id": "bgRemover",
-        "name": "Hapus Background",
-        "element_id": "tool-bgRemover",
-        "keywords": [
-            "bg remover", "hapus background", "hilangkan latar", "background transparan", 
-            "remove bg", "transparan", "hapus latar", "potong background", "bikin png transparan"
-        ],
-        "desc": "Penghapus latar belakang gambar berbasis AI yang memotong subjek foto utama secara rapi dan otomatis menjadi PNG transparan."
-    },
-    "resolver": {
-        "id": "resolver",
-        "name": "Safelink & Link Resolver",
-        "element_id": "tool-resolver",
-        "keywords": [
-            "resolver", "safelink", "shortlink", "bypass link", "lewati link", "buka link",
-            "resolve link", "ouo", "bitly", "s.id", "linkvertise", "adf.ly", "url resolver",
-            "sfl", "sfl.gl", "safelinku", "bypass", "lewati safelink", "mediafire link", 
-            "bypasser", "link safelink", "iklan link", "lewati iklan", "lewat link",
-            "buka safelink", "tembus safelink", "tembus link"
-        ],
-        "desc": "Fitur Safelink & Shortlink Resolver untuk melewati safelink bertingkat (Sfl.gl, SafelinkU, Ouo, Bitly, dll), melewati countdown waktu dan iklan membingungkan agar langsung mendapatkan link unduhan asli (Mediafire, Google Drive, Mega, dll) secara instan tanpa ribet."
-    }
-}
+def load_shared_tools_catalog() -> List[Dict[str, Any]]:
+    """Muat daftar alat langsung dari toolsMetadata.js agar sinkron 100% dengan frontend."""
+    metadata_path = BASE_DIR.parent / "frontend" / "src" / "shared" / "config" / "toolsMetadata.js"
+    try:
+        raw_js = metadata_path.read_text(encoding="utf-8")
+        match = re.search(r"TOOLS_CATALOG_DATA\s*=\s*(\[[\s\S]*?\]);", raw_js)
+        if match:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, list) and parsed:
+                return parsed
+    except Exception:
+        pass
+    return []
 
-TOUR_ORDER = [
-    "downloader", "jjFinder", "pngToPdf", "linkToDoc", 
-    "imageToLink", "compressor", "qrStudio", "audioMerger", 
-    "photoStudio", "videoStudio", "videoTrimmer", "bgRemover", "resolver"
-]
+
+_SHARED_CATALOG = load_shared_tools_catalog()
+
+if _SHARED_CATALOG:
+    TOUR_ORDER = [item["id"] for item in _SHARED_CATALOG]
+    KURO_TOOLS = {
+        item["id"]: {
+            "id": item["id"],
+            "category": item.get("category", "utility"),
+            "name": item.get("defaultName", item["id"]),
+            "element_id": f"tool-{item['id']}",
+            "keywords": item.get("keywords") or [str(item.get("defaultName", item["id"])).lower()],
+            "desc": item.get("botSummary") or item.get("defaultDesc", ""),
+            "howToUse": item.get("howToUse", ""),
+        }
+        for item in _SHARED_CATALOG
+    }
+else:
+    TOUR_ORDER = ["downloader"]
+    KURO_TOOLS = {
+        "downloader": {
+            "id": "downloader",
+            "category": "downloader",
+            "name": "Media Downloader",
+            "element_id": "tool-downloader",
+            "keywords": ["download", "downloader", "unduh", "tiktok", "instagram", "youtube"],
+            "desc": "Unduh video HD, foto slide, dan audio jernih tanpa watermark dari berbagai platform.",
+            "howToUse": "Tempel URL media, tekan Download Media, lalu pilih resolusi MP4 atau Audio jernih.",
+        }
+    }
+
+SHORT_TOPIC_TOKENS = {"ig", "yt", "am", "sw", "jj", "qr", "tt", "ip", "ai", "wa", "id"}
 
 class ChatRequest(BaseModel):
     message: str
@@ -216,16 +119,31 @@ def clean_speech_text(text: str) -> str:
     return clean.strip()
 
 def detect_tool_mention(text: str) -> Optional[str]:
-    """Mendeteksi apakah pertanyaan pengguna merujuk ke salah satu dari 12 alat Kuro menggunakan batas kata ketat."""
+    """Deteksi alat terbaik berdasarkan nama, ID, dan kata kunci dari katalog dinamis."""
     clean = text.lower()
+    best_id: Optional[str] = None
+    best_score = 0
+
     for tool_id, tool_data in KURO_TOOLS.items():
+        score = 0
         if tool_data["name"].lower() in clean:
-            return tool_id
-        for kw in tool_data["keywords"]:
-            # Gunakan regex word boundary agar singkatan pendek seperti 'am', 'ig', 'yt' tidak salah mencocokkan kata biasa
-            if re.search(r'\b' + re.escape(kw) + r'\b', clean):
-                return tool_id
-    return None
+            score += 100
+        if re.search(r'\b' + re.escape(tool_id.lower()) + r'\b', clean):
+            score += 60
+        for kw in tool_data.get("keywords", []):
+            k = str(kw or "").lower().strip()
+            if not k:
+                continue
+            if len(k) <= 3 or k in SHORT_TOPIC_TOKENS:
+                if re.search(r'\b' + re.escape(k) + r'\b', clean):
+                    score += 20
+            elif k in clean:
+                score += 25 + min(20, len(k))
+        if score > best_score:
+            best_score = score
+            best_id = tool_id
+
+    return best_id if best_score > 0 else None
 
 def is_profane_or_abusive(text: str) -> bool:
     """Mendeteksi kata kasar, makian, ujaran kebencian, rasisme, atau singkatan kotor gaul."""
@@ -288,26 +206,27 @@ def is_alltoolskuro_topic(text: str) -> bool:
     if is_web_intro_or_identity_query(clean):
         return True
 
-    full_keywords = [
-        "kuro", "kurobot", "alltoolskuro", "alltools", "studio", "fitur", "alat", "tool", 
-        "menu", "panduan", "cara pakai", "cara menggunakan", "gmn cara", "gimana cara", "cara pakenya", "bantuan", "tour", "tur",
-        "safelink", "bypass", "bypasser", "sfl", "sfl.gl", "safelinku", "ouo", "bitly", "shortlink", "resolver", "lewati", "iklan",
-        "capcut", "template", "template capcut", "jedag jedug", "jedag-jedug",
-        "preset", "alight motion", "preset am", "xml", "google drive", "drive xml",
-        "download", "downloader", "unduh", "donlod", "tiktok", "instagram", "youtube", "status wa", "anti burik",
-        "png to pdf", "pdf", "ppt", "dokumen", "scribd", "slideshare", "doc", "bikin pdf",
-        "image to link", "file ke link", "kompres", "compress", "kecilkan", "qrcode",
-        "audio", "musik", "lagu", "merger", "photo studio", "video studio", "trimmer", "potong video",
-        "hapus background", "bg remover", "hapus bg", "transparan", "gratis", "update", "pembaruan", "apk", "aplikasi",
+    base_keywords = [
+        "kuro", "kurobot", "alltoolskuro", "alltools", "studio", "fitur", "alat", "tool",
+        "menu", "panduan", "cara pakai", "cara menggunakan", "gmn cara", "gimana cara", "cara pakenya",
+        "bantuan", "tour", "tur", "gratis", "update", "pembaruan", "apk", "aplikasi",
         "web", "website", "situs", "platform", "fungsi", "kegunaan", "manfaat", "tujuan"
     ]
-    if any(kw in clean for kw in full_keywords):
+    if any(kw in clean for kw in base_keywords):
         return True
 
-    short_keywords = ["ig", "yt", "am", "sw", "jj", "qr", "tt", "app"]
-    for sk in short_keywords:
-        if re.search(r'\b' + re.escape(sk) + r'\b', clean):
+    for tid, tdata in KURO_TOOLS.items():
+        if tdata["name"].lower() in clean:
             return True
+        for kw in tdata.get("keywords", []):
+            k = str(kw or "").lower().strip()
+            if not k:
+                continue
+            if len(k) <= 3 or k in SHORT_TOPIC_TOKENS:
+                if re.search(r'\b' + re.escape(k) + r'\b', clean):
+                    return True
+            elif k in clean:
+                return True
     return False
 
 @app.get("/api/health")
@@ -410,7 +329,7 @@ def handle_chat(req: ChatRequest):
     if any(re.search(pat, lower_msg) for pat in tour_patterns):
         first_tool = TOUR_ORDER[0]
         return ChatResponse(
-            reply="Fufufu~ Pilihan tepat! Saya akan memandu Anda melihat dan memahami seluruh 13 fitur hebat di AllToolsKuro satu per satu. Ayo ikuti saya!",
+            reply=f"Fufufu~ Pilihan tepat! Saya akan memandu Anda melihat dan memahami seluruh {len(TOUR_ORDER)} fitur hebat di AllToolsKuro satu per satu. Ayo ikuti saya!",
             is_valid_context=True,
             animation="talking",
             action="start_tour",
@@ -419,15 +338,10 @@ def handle_chat(req: ChatRequest):
             tour_sequence=TOUR_ORDER
         )
 
-    # 6. DETEKSI SINGKATAN CARA PAKE / PANDUAN
-    if any(re.search(r'\b' + re.escape(g) + r'\b', lower_msg) for g in ["gmn cara", "cara pakenya", "cara pakai", "gimana cara", "cara gunain", "bingung", "panduan"]):
+    if any(re.search(r'\b' + re.escape(g) + r'\b', lower_msg) for g in ["gmn cara", "cara pakenya", "cara pakai", "gimana cara", "cara gunain", "bingung", "panduan"]) and not detect_tool_mention(lower_msg):
         guide_text = (
-            "Caranya sangat mudah! Pilih alat yang kamu butuhkan di beranda AllToolsKuro:\n"
-            "• Unduh video? Gunakan Media Downloader.\n"
-            "• Lewati iklan bertingkat? Gunakan Safelink Bypasser.\n"
-            "• Cari sound jedag-jedug viral? Gunakan Cari Link JJ.\n"
-            "• Satukan foto jadi PDF? Gunakan PNG to PDF.\n"
-            "Klik tombol 'Tour Web' jika ingin Kuro ajak keliling otomatis!"
+            f"Caranya sangat mudah! Pilih salah satu dari {len(TOUR_ORDER)} alat di beranda AllToolsKuro, "
+            "lalu klik tombol 'Jelaskan Semua Fitur' jika ingin mengikuti tur interaktif 1 per 1!"
         )
         return ChatResponse(
             reply=guide_text,
@@ -439,51 +353,14 @@ def handle_chat(req: ChatRequest):
             tour_sequence=None
         )
 
-    # 7. DETEKSI SINGKATAN BIKIN PDF DARI FOTO
-    if any(re.search(r'\b' + re.escape(b) + r'\b', lower_msg) for b in ["bikin pdf", "foto ke pdf", "foto jd pdf", "gambar ke pdf", "png to pdf"]):
-        t_info = KURO_TOOLS["pngToPdf"]
-        return ChatResponse(
-            reply=f"Tentu saja! Fitur {t_info['name']} siap membantumu menyatukan banyak foto/gambar menjadi satu file PDF berkualitas tinggi dengan cepat.",
-            is_valid_context=True,
-            animation="talking",
-            action="navigate_tool",
-            target_tool="pngToPdf",
-            target_element=t_info["element_id"],
-            tour_sequence=None
-        )
-
-    # 5. Deteksi Fitur Safelink Bypasser / Resolver
-    if any(k in lower_msg for k in ["safelink", "bypass", "bypasser", "shortlink", "sfl", "resolver"]):
-        t_info = KURO_TOOLS["resolver"]
-        return ChatResponse(
-            reply=f"Tentu saja! Ini dia fitur {t_info['name']}. {t_info['desc']} Tempelkan tautan safelink Anda untuk langsung mendapatkan link unduhan asli tanpa iklan bertingkat!",
-            is_valid_context=True,
-            animation="talking",
-            action="navigate_tool",
-            target_tool="resolver",
-            target_element=t_info["element_id"],
-            tour_sequence=None
-        )
-
-    # 6. Deteksi Fitur Cari Link JJ / CapCut / Alight Motion / XML
-    if any(k in lower_msg for k in ["capcut", "alight motion", "xml", "preset", "jj", "jedag"]):
-        t_info = KURO_TOOLS["jjFinder"]
-        return ChatResponse(
-            reply=f"Tentu! Fitur {t_info['name']} menyediakan ribuan template CapCut, preset Alight Motion, dan file XML Google Drive yang siap digunakan. Tempel tautan CapCut/AM atau cari kata kunci sound yang diinginkan!",
-            is_valid_context=True,
-            animation="talking",
-            action="navigate_tool",
-            target_tool="jjFinder",
-            target_element=t_info["element_id"],
-            tour_sequence=None
-        )
-
     # 7. Deteksi Fitur Spesifik Lainnya
     target_tool_id = detect_tool_mention(lower_msg)
     if target_tool_id:
         t_info = KURO_TOOLS[target_tool_id]
+        how_to = t_info.get("howToUse", "")
+        how_to_suffix = f" Cara pakai: {how_to}" if how_to else ""
         return ChatResponse(
-            reply=clean_speech_text(f"Tentu saja! Ini dia fitur {t_info['name']}. {t_info['desc']} Anda bisa langsung menggunakannya sekarang!"),
+            reply=clean_speech_text(f"Tentu saja! Ini dia fitur {t_info['name']}. {t_info['desc']}{how_to_suffix}"),
             is_valid_context=True,
             animation="talking",
             action="navigate_tool",
@@ -504,14 +381,22 @@ def handle_chat(req: ChatRequest):
             tour_sequence=None
         )
 
-    # 9. Panduan Umum Fitur AllToolsKuro
-    if any(k in lower_msg for k in ["fitur", "alat", "bisa apa", "panduan", "cara"]):
+    if any(k in lower_msg for k in ["fitur", "alat", "bisa apa", "panduan", "cara", "berapa"]):
+        cat_labels = {
+            "downloader": "Downloader & Preset",
+            "file": "Dokumen & Konversi",
+            "creative": "Studio & Kreatif",
+            "utility": "Utilitas, AI & WA",
+        }
+        sections = []
+        for idx, cat_id in enumerate(["downloader", "file", "creative", "utility"], start=1):
+            names = [KURO_TOOLS[tid]["name"] for tid in TOUR_ORDER if KURO_TOOLS[tid].get("category") == cat_id]
+            if names:
+                sections.append(f"{idx}. {cat_labels[cat_id]} ({len(names)}): {', '.join(names)}.")
         overview_text = (
-            "AllToolsKuro memiliki 13 fitur utilitas lengkap:\n"
-            "1. Media: Media Downloader (4K & 1080p Status WA Anti-Burik), Cari Link JJ (Template CapCut & Preset Alight Motion), dan Audio Merger.\n"
-            "2. Dokumen: Safelink Bypasser (Bypass link iklan Sfl.gl/SafelinkU ke direct link), PNG to PDF, Link to PDF/PPT (Scribd/SlideShare), dan File ke Link.\n"
-            "3. Studio & Visual: Hapus Background AI, QR Code Studio, Photo Studio, Video Studio, Kompres Media HD, dan Video Trimmer.\n\n"
-            "Fitur mana yang ingin Anda gunakan hari ini?"
+            f"AllToolsKuro memiliki {len(TOUR_ORDER)} alat utama siap pakai:\n"
+            + "\n".join(sections)
+            + f"\n\nKlik 'Jelaskan Semua Fitur' untuk mengikuti tur 1/{len(TOUR_ORDER)} sampai {len(TOUR_ORDER)}/{len(TOUR_ORDER)}."
         )
         return ChatResponse(
             reply=overview_text,

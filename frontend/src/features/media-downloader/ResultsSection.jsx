@@ -290,6 +290,9 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
     }
     if (activeAudio.proxyUrl) list.push(activeAudio.proxyUrl);
     if (activeAudio.url) list.push(activeAudio.url);
+    if (activeAudio.fallbackVideoUrl) {
+      list.push(`/api/proxy-stream?url=${encodeURIComponent(activeAudio.fallbackVideoUrl)}&type=audio`);
+    }
     return [...new Set(list)];
   }, [activeAudio]);
 
@@ -456,21 +459,33 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
     });
   };
 
-  // State error & metrik stream untuk proxy download
+  // State error, tahapan ekstraksi, dan metrik stream untuk proxy download
   const [proxyError, setProxyError] = useState('');
+  const [downloadStatusText, setDownloadStatusText] = useState('');
 
-  // Pemicu unduhan 3-lapis (Direct CORS -> Vercel POST -> Render Zero-Disk POST)
-  const triggerNativeDownload = async (rawUrl, filename, mediaId = null) => {
+  // Pemicu unduhan tahan CORS + validasi biner & ekstraksi audio jernih
+  const triggerNativeDownload = async (rawUrl, filename, mediaId = null, options = {}) => {
     const id = mediaId || filename || 'dl';
     setDownloadingId(id);
     setProxyError('');
+    setDownloadStatusText(
+      options.extractAudio
+        ? (isEn ? 'Downloading & extracting clear audio...' : 'Mengunduh & mengekstrak audio jernih...')
+        : (isEn ? 'Preparing media download...' : 'Menyiapkan unduhan media...')
+    );
     setDownloadProgress(prev => ({ ...prev, [id]: 12 }));
 
     try {
-      await downloadMediaViaProxy({
+      const saved = await downloadMediaViaProxy({
         url: rawUrl,
+        fallbackUrl: options.fallbackUrl || '',
+        muxAudioUrl: options.muxAudioUrl || '',
         filename,
         platform: result?.platformName || result?.platform || '',
+        extractAudio: Boolean(options.extractAudio),
+        onStage: (stageMsg) => {
+          if (stageMsg) setDownloadStatusText(stageMsg);
+        },
         onProgress: ({ percent }) => {
           if (typeof percent === 'number') {
             setDownloadProgress(prev => ({ ...prev, [id]: Math.max(prev[id] || 12, percent) }));
@@ -479,11 +494,13 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
         onError: (msg) => setProxyError(msg),
       });
       setDownloadProgress(prev => ({ ...prev, [id]: 100 }));
+      return saved;
     } catch {
-      // onError sudah menampilkan toast di halaman
+      return null;
     } finally {
       setTimeout(() => {
         setDownloadingId(null);
+        setDownloadStatusText('');
         setDownloadProgress(prev => {
           const next = { ...prev };
           delete next[id];
@@ -573,31 +590,47 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
     }
   };
 
-  // Mengunduh media langsung ke perangkat melalui jalur POST proxy 3-lapis anti-HTTP 400
+  // Mengunduh media langsung ke perangkat dengan validasi audio/video dan fallback sumber
   const downloadToDevice = async (mediaItem, customFilename = null, explicitId = null) => {
     if (!mediaItem) return;
     const mediaId = explicitId || mediaItem.id || mediaItem.type || 'media';
+    const isAudioItem = mediaItem.type === 'audio';
 
     const ext = mediaItem.extension || (
       mediaItem.type === 'gif' ? 'gif' :
       mediaItem.type === 'image' || mediaItem.type === 'photo' ? 'jpg' :
-      mediaItem.type === 'audio' ? 'mp3' : 'mp4'
+      isAudioItem ? 'mp3' : 'mp4'
     );
+
+    const baseAudioFallback =
+      mediaItem.fallbackVideoUrl ||
+      primaryVideoSource?.url ||
+      videoSlidesList[0]?.url ||
+      '';
 
     const filename = customFilename || mediaItem.filename || (
       mediaItem.type === 'gif'
         ? `kuro_gif_${Date.now()}.${ext}`
         : mediaItem.type === 'image' || mediaItem.type === 'photo'
         ? `kuro_photo_${Date.now()}.${ext}` 
-        : mediaItem.type === 'audio' 
+        : isAudioItem 
         ? `kuro_audio_${Date.now()}.mp3` 
         : mediaItem.type === 'live_wallpaper'
         ? `kuro_live_wallpaper_${Date.now()}.${ext}`
         : `kuro_video_${Date.now()}.${ext}`
     );
 
-    recordMediaInGallery(mediaItem, filename, mediaId);
-    await triggerNativeDownload(mediaItem.url, filename, mediaId);
+    const saved = await triggerNativeDownload(mediaItem.url, filename, mediaId, {
+      extractAudio: isAudioItem,
+      fallbackUrl: isAudioItem ? baseAudioFallback : '',
+      muxAudioUrl: !isAudioItem ? (mediaItem.muxAudioUrl || '') : ''
+    });
+
+    if (saved) {
+      const actualName = saved.filename || filename;
+      const finalExt = saved.extractedExt || ext;
+      recordMediaInGallery({ ...mediaItem, extension: finalExt }, actualName, mediaId);
+    }
   };
 
   // Mengunduh seluruh slide secara berurutan sebagai file satuan (.jpg/.gif/.mp4)
@@ -642,12 +675,21 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
         await new Promise(r => setTimeout(r, 350));
       }
 
-      // Jika ada audio trek, unduh juga sebagai file audio satuan
+      // Jika ada audio trek, ekstrak/unduh audio murni yang valid
       if (activeAudio && activeAudio.url) {
-        setDownloadAllProgressText(isEn ? 'Downloading audio track...' : 'Mengunduh musik...');
+        setDownloadAllProgressText(isEn ? 'Extracting & downloading clear audio...' : 'Mengekstrak & mengunduh audio...');
         const audioFilename = activeAudio.filename || `slide_audio_${Date.now()}.mp3`;
-        await triggerNativeDownload(activeAudio.url, audioFilename, 'audio_bulk');
-        recordMediaInGallery(activeAudio, audioFilename, 'audio');
+        const audioSaved = await triggerNativeDownload(activeAudio.url, audioFilename, 'audio_bulk', {
+          extractAudio: true,
+          fallbackUrl: activeAudio.fallbackVideoUrl || videoSlidesList[0]?.url || ''
+        });
+        if (audioSaved) {
+          recordMediaInGallery(
+            { ...activeAudio, extension: audioSaved.extractedExt || 'mp3' },
+            audioSaved.filename || audioFilename,
+            'audio'
+          );
+        }
         await new Promise(r => setTimeout(r, 350));
       }
 
@@ -787,12 +829,13 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
         <div className="w-full border-2 border-red-600 bg-red-50 rounded-xl p-3 flex items-start gap-2 shadow-[2px_2px_0px_#dc2626]">
           <span className="text-red-600 font-black text-base leading-none shrink-0 mt-0.5">!</span>
           <div className="flex-1 min-w-0">
-            <p className="text-xs font-bold text-red-700 leading-snug break-words">{proxyError}</p>
-            <p className="text-xs text-red-500 mt-0.5">Coba klik <strong>Proses Ulang</strong> untuk mendapatkan link unduhan baru.</p>
+            <p className="text-xs font-bold text-red-900 leading-snug break-words">{proxyError}</p>
+            <p className="text-xs text-red-800 mt-0.5 font-medium">Coba klik <strong>Proses Ulang</strong> untuk mendapatkan tautan unduhan baru.</p>
           </div>
           <button
+            type="button"
             onClick={() => setProxyError('')}
-            className="shrink-0 text-red-500 hover:text-red-700 font-black text-sm leading-none cursor-pointer"
+            className="shrink-0 min-h-[32px] min-w-[32px] text-red-800 hover:text-black font-black text-sm leading-none cursor-pointer flex items-center justify-center"
             aria-label="Tutup notifikasi"
           >✕</button>
         </div>
@@ -1306,7 +1349,7 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
                       <div className="font-extrabold text-xs tracking-tight truncate">
                         {opt.label}
                       </div>
-                      <div className={`text-[10px] font-mono font-bold ${isSelected ? 'text-neutral-300' : 'text-neutral-500'}`}>
+                      <div className={`text-[10px] font-mono font-bold ${isSelected ? 'text-neutral-200' : 'text-neutral-700'}`}>
                         {opt.sizeEst || opt.quality}
                       </div>
                     </button>
@@ -1367,7 +1410,7 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
                     )}
                     <span className="relative z-10 font-bold truncate">
                       {isVideoDownloading 
-                        ? `Mengunduh... ${videoPercent}%` 
+                        ? `${downloadStatusText || (isEn ? 'Downloading...' : 'Mengunduh...')} (${videoPercent}%)`
                         : isAudioType
                         ? `${isEn ? 'Download Audio MP3' : 'Download Audio MP3'} (${activeRegularVideo.label})`
                         : `${isEn ? 'Download Video MP4' : 'Download Video MP4'} (${activeRegularVideo.label})`}
@@ -1442,9 +1485,9 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
               className="w-full h-2 bg-neutral-300 rounded-none appearance-none cursor-pointer accent-black focus:outline-none"
             />
 
-            <div className="flex items-center justify-between text-xs font-mono font-bold">
+            <div className="flex items-center justify-between text-xs font-mono font-bold text-black">
               <span>{formatTime(audioCurrentTime)}</span>
-              <span className="text-neutral-500 font-normal">
+              <span className="text-neutral-700 font-semibold">
                 {isAudioLoading ? (isEn ? 'Loading audio...' : 'Memuat audio...') : isPlayingAudio ? (isEn ? 'Playing' : 'Sedang Diputar') : (isEn ? 'Audio Preview' : 'Pratinjau Suara')}
               </span>
               <span>{formatTime(audioDuration)}</span>
@@ -1501,29 +1544,37 @@ export default function ResultsSection({ result, preferredFormat = '1080p', onRe
             const audioPercent = downloadProgress[audioId] || 0;
 
             return (
-              <button
-                type="button"
-                onClick={() => downloadToDevice(activeAudio, `audio_${Date.now()}.mp3`, audioId)}
-                disabled={isAudioDownloading}
-                className="w-full relative overflow-hidden py-3 rounded-lg border-2 border-black bg-black text-white font-extrabold text-xs sm:text-sm hover:bg-neutral-800 shadow-[3px_3px_0px_#000000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-85 min-h-[44px]"
-              >
-                {isAudioDownloading && (
-                  <div 
-                    className="absolute left-0 top-0 bottom-0 bg-neutral-700/60 transition-all duration-150 pointer-events-none"
-                    style={{ width: `${audioPercent}%` }}
-                  />
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => downloadToDevice(activeAudio, activeAudio.filename || `audio_${Date.now()}.mp3`, audioId)}
+                  disabled={isAudioDownloading}
+                  className="w-full relative overflow-hidden py-3 rounded-lg border-2 border-black bg-black text-white font-extrabold text-xs sm:text-sm hover:bg-neutral-800 shadow-[3px_3px_0px_#000000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-85 min-h-[44px]"
+                >
+                  {isAudioDownloading && (
+                    <div 
+                      className="absolute left-0 top-0 bottom-0 bg-neutral-700/60 transition-all duration-150 pointer-events-none"
+                      style={{ width: `${audioPercent}%` }}
+                    />
+                  )}
+                  {isAudioDownloading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin text-white relative z-10" />
+                  ) : (
+                    <Download className="w-4 h-4 stroke-[2.5] relative z-10" />
+                  )}
+                  <span className="relative z-10 font-bold">
+                    {isAudioDownloading 
+                      ? `${downloadStatusText || (isEn ? 'Extracting clear audio...' : 'Mengekstrak audio jernih...')} (${audioPercent}%)`
+                      : (isEn ? 'Download Audio File (MP3 / Extracted)' : 'Download File Audio Jernih (MP3)')}
+                  </span>
+                </button>
+                {isAudioDownloading && downloadStatusText && (
+                  <div className="px-3 py-2 rounded-lg border-2 border-black bg-amber-100 text-black text-xs font-bold flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>{downloadStatusText}</span>
+                  </div>
                 )}
-                {isAudioDownloading ? (
-                  <RefreshCw className="w-4 h-4 animate-spin text-white relative z-10" />
-                ) : (
-                  <Download className="w-4 h-4 stroke-[2.5] relative z-10" />
-                )}
-                <span className="relative z-10 font-bold">
-                  {isAudioDownloading 
-                    ? `Mengunduh Audio... ${audioPercent}%`
-                    : (isEn ? 'Download Audio MP3 File' : 'Download File Audio MP3')}
-                </span>
-              </button>
+              </div>
             );
           })()}
 

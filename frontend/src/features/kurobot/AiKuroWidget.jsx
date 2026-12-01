@@ -21,7 +21,12 @@ import {
   resetDeviceAngerState 
 } from '../../shared/utils/storageService';
 import { isToxicText } from '../../shared/utils/toxicFilter';
-import { cleanSpeechText, KURO_TOOLS_CATALOG } from './kurobotCatalog';
+import {
+  cleanSpeechText,
+  KURO_TOOLS_CATALOG,
+  findBestCatalogTool,
+  buildDynamicOverviewReply
+} from './kurobotCatalog';
 import TourSpotlightOverlay from './TourSpotlightOverlay';
 
 const POSITION_STORAGE_KEY = 'kuro_bot_floating_pos';
@@ -552,16 +557,17 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
       return;
     }
 
-    // 3. Deteksi lokal pertanyaan pengenalan & daftar semua fitur
+    // 3. Deteksi lokal pertanyaan jumlah/daftar/tur semua fitur (otomatis terhitung dari Master Registry)
     const lower = textToSend.toLowerCase();
     if (
-      lower.includes('jelaskan semua fitur') || 
-      lower.includes('semua fitur') || 
-      lower.includes('daftar fitur') || 
-      lower.includes('list fitur') || 
+      lower.includes('jelaskan semua fitur') ||
+      lower.includes('semua fitur') ||
+      lower.includes('daftar fitur') ||
+      lower.includes('list fitur') ||
       lower.includes('apa saja fiturnya') ||
       lower.includes('fitur apa saja') ||
-      lower.includes('mulai tur')
+      lower.includes('mulai tur') ||
+      lower.includes('tour web')
     ) {
       setInputText('');
       setMessages(prev => [...prev, { sender: 'user', text: 'Jelaskan Semua Fitur' }]);
@@ -569,26 +575,13 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
       return;
     }
 
-    // 3B. Pengetahuan langsung fitur Stiker Suara WA (Native #134 + Multi Video + Keamanan)
-    const isWaSoundStickerQuery =
-      lower.includes('stiker suara') ||
-      lower.includes('stiker audio') ||
-      lower.includes('sound sticker') ||
-      lower.includes('stiker bersuara') ||
-      lower.includes('stiker wa') ||
-      lower.includes('#134') ||
-      lower.includes('devicesecret') ||
-      (lower.includes('multi video') && (lower.includes('stiker') || lower.includes('wa')));
-
-    if (isWaSoundStickerQuery) {
-      const soundReply = `Fitur Stiker Suara WA (#134 berikon speaker) memungkinkan kamu membuat stiker 1:1 bersuara asli WhatsApp langsung di browser secara lokal (Zero-Disk), ${userName}! Tersedia 2 mode: Foto/Video + Sound dan Multi Video (maksimal durasi 6 detik), lengkap dengan Simulasi Live WA sebelum dikirim dan Antrean hingga 15 item campuran. Koneksi WA memakai Kode Pairing/QR dengan isolasi perangkat ganda (deviceId + deviceSecret) tanpa menyimpan media di server.`;
+    if (/\b(berapa fitur|berapa alat|total fitur|total alat|jumlah fitur|jumlah alat)\b/i.test(lower)) {
+      const countReply = buildDynamicOverviewReply(KURO_TOOLS_CATALOG);
       setInputText('');
       setMessages(prev => [...prev, { sender: 'user', text: textToSend }]);
-      streamText(soundReply, () => {
-        setMessages(prev => [
-          ...prev,
-          { sender: 'ai', text: soundReply, animation: 'idle', toolId: 'waSoundSticker' }
-        ]);
+      setAnimState('talking');
+      streamText(countReply, () => {
+        setMessages(prev => [...prev, { sender: 'ai', text: countReply, animation: 'talking' }]);
       });
       return;
     }
@@ -635,53 +628,27 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
         }, anim);
       }
     } catch (_) {
-      // Fallback offline jika koneksi AI terganggu
-      if (lower.includes('safelink') || lower.includes('bypass') || lower.includes('shortlink') || lower.includes('linktree')) {
-        const fbMsg = `Ini dia fitur Safelink & Linktree Resolver, ${userName}! Alat instan untuk melewati tautan iklan bertingkat (Sfl.gl, SafelinkU, Ouo) langsung ke unduhan Mediafire/GDrive dan mengekstrak tautan Linktree.`;
+      // Fallback offline dinamis dari Master Registry KURO_TOOLS_CATALOG
+      const matchedTool = findBestCatalogTool(textToSend, KURO_TOOLS_CATALOG);
+      if (matchedTool) {
+        const fbMsg = `${matchedTool.name}, ${userName}: ${matchedTool.botSummary || matchedTool.desc} Cara pakai: ${matchedTool.howToUse}`;
         setAnimState('talking');
         streamText(fbMsg, () => {
-          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: 'resolver' }]);
+          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: matchedTool.id }]);
         });
         return;
       }
 
-      if (lower.includes('stalk') || lower.includes('tiktok') || lower.includes('instagram') || lower.includes('twitter') || lower.includes('github')) {
-        const fbMsg = `Fitur Social Media Stalker siap memantau profil TikTok, Instagram, X (Twitter), dan GitHub secara 100% anonim tanpa login, ${userName}!`;
+      if (/\b(fitur|alat|bisa apa|menu|panduan)\b/i.test(lower)) {
+        const overviewFb = buildDynamicOverviewReply(KURO_TOOLS_CATALOG);
         setAnimState('talking');
-        streamText(fbMsg, () => {
-          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: 'tiktokStalker' }]);
+        streamText(overviewFb, () => {
+          setMessages(prev => [...prev, { sender: 'ai', text: overviewFb, animation: 'talking' }]);
         });
         return;
       }
 
-      if (lower.includes('anime')) {
-        const fbMsg = `Fitur Rekomendasi Anime menyediakan ribuan judul terbaik berdasarkan kombinasi genre dan rating MyAnimeList, ${userName}.`;
-        setAnimState('talking');
-        streamText(fbMsg, () => {
-          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: 'animeFinder' }]);
-        });
-        return;
-      }
-
-      if (lower.includes('manhwa')) {
-        const fbMsg = `Fitur Rekomendasi Manhwa menghadirkan katalog komik Korea terlengkap dengan sinopsis dan skor pembaca, ${userName}.`;
-        setAnimState('talking');
-        streamText(fbMsg, () => {
-          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: 'manhwaFinder' }]);
-        });
-        return;
-      }
-
-      if (lower.includes('capcut') || lower.includes('preset') || lower.includes('alight motion') || lower.includes('jj')) {
-        const fbMsg = `Fitur Cari Link JJ menyediakan ribuan sound viral, preset Alight Motion, dan template CapCut siap pakai, ${userName}.`;
-        setAnimState('talking');
-        streamText(fbMsg, () => {
-          setMessages(prev => [...prev, { sender: 'ai', text: fbMsg, animation: 'talking', toolId: 'jjFinder' }]);
-        });
-        return;
-      }
-
-      const defaultFallback = `KuroBot siap membantu kebutuhan media, dokumen, dan navigasi di AllToolsKuro, ${userName}! Tanyakan seputar fitur yang tersedia atau klik 'Jelaskan Semua Fitur'.`;
+      const defaultFallback = `KuroBot mengenali ${KURO_TOOLS_CATALOG.length} alat utama di AllToolsKuro, ${userName}! Tanyakan nama alat (mis. AM Premium Activator, Media Downloader, Stiker Suara WA) atau klik 'Jelaskan Semua Fitur'.`;
       setAnimState('confused');
       streamText(defaultFallback, () => {
         setMessages(prev => [...prev, { sender: 'ai', text: defaultFallback, animation: 'confused' }]);
@@ -1286,7 +1253,14 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
               }}
               className="px-2.5 py-1 rounded-md bg-white hover:bg-blue-50 text-blue-700 border border-black text-[11px] font-bold font-mono shrink-0 cursor-pointer shadow-[1px_1px_0px_#000000] transition-colors"
             >
-              Jelaskan Semua Fitur
+              Jelaskan Semua Fitur ({KURO_TOOLS_CATALOG.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSendMessage('bagaimana cara pakai AM Premium Activator?')}
+              className="px-2.5 py-1 rounded-md bg-amber-100 hover:bg-amber-200 text-black border border-black text-[11px] font-bold font-mono shrink-0 cursor-pointer shadow-[1px_1px_0px_#000000] transition-colors"
+            >
+              AM Premium VIP
             </button>
             <button
               type="button"
@@ -1347,7 +1321,7 @@ export default function AiKuroWidget({ currentScreen, onNavigateScreen, onOpenTo
               placeholder={angerState.isAngry ? `Kuro sedang ngambek... (${remainingCountdown}) • Ketik maaf untuk membujuk` : 'Tanya seputar fitur AllToolsKuro...'}
               disabled={isTyping}
               maxLength={200}
-              className="flex-1 px-3 py-2 rounded-xl border-2 border-black bg-neutral-50 text-neutral-900 placeholder:text-neutral-400 text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-black disabled:opacity-50"
+              className="flex-1 px-3 py-2 rounded-xl border-2 border-black bg-neutral-50 text-neutral-900 placeholder:text-neutral-600 text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-black disabled:opacity-50"
             />
             <button
               type="submit"

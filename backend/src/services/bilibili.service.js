@@ -36,6 +36,8 @@ export async function downloadBilibili(rawUrl) {
     let title = 'Bilibili Video';
     let author = 'Bilibili Creator';
     let thumbnail = null;
+    let cid = null;
+    let playableUrl = null;
 
     if (bvid) {
       try {
@@ -50,6 +52,7 @@ export async function downloadBilibili(rawUrl) {
           const d = apiRes.data.data;
           title = d.title || title;
           author = d.owner?.name || author;
+          cid = d.cid || d.pages?.[0]?.cid || null;
           thumbnail = d.pic ? (d.pic.startsWith('http') ? d.pic : 'https:' + d.pic) : null;
         }
       } catch (apiErr) {
@@ -57,34 +60,39 @@ export async function downloadBilibili(rawUrl) {
       }
     }
 
-    // 3. Fallback scraping HTML langsung jika API terbatas
-    if (title === 'Bilibili Video' || !thumbnail) {
+    if (bvid && cid) {
       try {
-        const htmlRes = await axios.get(targetUrl, {
-          headers: {
-            'User-Agent': 'facebookexternalhit/1.1 (+https://www.facebook.com/externalhit_uatext.php)',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-          },
-          timeout: 8000
-        });
-        const $ = cheerio.load(htmlRes.data);
-        title = $('meta[property="og:title"]').attr('content') || $('title').text().trim() || title;
-        author = $('meta[name="author"]').attr('content') || author;
-        if (!thumbnail) {
-          thumbnail = $('meta[property="og:image"]').attr('content') || null;
+        const playRes = await axios.get(
+          `https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=80&fnval=1&platform=html5&high_quality=1`,
+          {
+            headers: {
+              'User-Agent': UA_DESKTOP,
+              'Referer': 'https://www.bilibili.com/'
+            },
+            timeout: 8000
+          }
+        );
+        const durl = playRes.data?.data?.durl;
+        if (Array.isArray(durl) && durl[0]?.url) {
+          playableUrl = durl[0].url;
         }
       } catch {}
     }
 
-    // Jika yt-dlp tersedia di backend lokal, gunakan untuk mendapatkan direct stream m4s/mp4
-    try {
-      const ytdlpResult = await downloadWithYtDlp(targetUrl, 'Bilibili');
-      if (ytdlpResult && ytdlpResult.success) {
-        return ytdlpResult;
-      }
-    } catch {}
+    // Jika yt-dlp tersedia di backend lokal, gunakan jika API HTML5 tidak menghasilkan stream
+    if (!playableUrl) {
+      try {
+        const ytdlpResult = await downloadWithYtDlp(targetUrl, 'Bilibili');
+        if (ytdlpResult && ytdlpResult.success) {
+          return ytdlpResult;
+        }
+      } catch {}
+    }
 
-    // Jika tanpa yt-dlp (misal serverless), kembalikan metadata Bilibili terverifikasi
+    if (!playableUrl) {
+      throw new Error('Tidak dapat mengambil stream video Bilibili (hanya mendukung video publik non-DRM).');
+    }
+
     return {
       success: true,
       platform: 'Bilibili',
@@ -103,14 +111,14 @@ export async function downloadBilibili(rawUrl) {
       musicInfo: {
         title,
         author,
-        url: targetUrl
+        url: playableUrl
       },
       downloadLinks: [
         {
           id: '1080p',
           label: 'Resolusi HD 1080p (Anime Master)',
           quality: '1080p Full HD',
-          url: targetUrl,
+          url: playableUrl,
           type: 'video',
           extension: 'mp4',
           filename: `bilibili_${bvid || Date.now()}_1080p.mp4`
@@ -119,7 +127,7 @@ export async function downloadBilibili(rawUrl) {
           id: '720p',
           label: 'Resolusi HD 720p',
           quality: '720p Standard HD',
-          url: targetUrl,
+          url: playableUrl,
           type: 'video',
           extension: 'mp4',
           filename: `bilibili_${bvid || Date.now()}_720p.mp4`
@@ -127,8 +135,10 @@ export async function downloadBilibili(rawUrl) {
         {
           id: 'audio',
           label: 'Audio MP3 Soundtrack',
-          quality: '320kbps Audio',
-          url: targetUrl,
+          quality: '192kbps Audio',
+          url: playableUrl,
+          fallbackVideoUrl: playableUrl,
+          needsAudioExtraction: true,
           type: 'audio',
           extension: 'mp3',
           filename: `bilibili_${bvid || Date.now()}_soundtrack.mp3`

@@ -354,7 +354,8 @@ export async function downloadTikTok(rawUrl) {
         });
       }
 
-      const rawMusicUrl = item.music_info?.play || item.music || standardPlayUrl || fullHdUrl;
+      const nativeMusicUrl = item.music_info?.play || item.music || null;
+      const rawMusicUrl = nativeMusicUrl || standardPlayUrl || fullHdUrl;
       let fullMusicUrl = null;
       if (rawMusicUrl) {
         fullMusicUrl = rawMusicUrl.startsWith('http') ? rawMusicUrl : `${base}${rawMusicUrl}`;
@@ -363,6 +364,8 @@ export async function downloadTikTok(rawUrl) {
           label: 'Audio MP3',
           quality: '128kbps (Original Sound)',
           url: fullMusicUrl,
+          fallbackVideoUrl: standardPlayUrl || fullHdUrl || null,
+          needsAudioExtraction: !nativeMusicUrl,
           type: 'audio',
           extension: 'mp3',
           filename: `tiktok_audio_${item.id || Date.now()}.mp3`
