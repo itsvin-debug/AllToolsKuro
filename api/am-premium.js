@@ -12,6 +12,7 @@ const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const KEY_PREFIX = ['amk', '_'].join('');
 const KEY_PREFIX_REGEX = new RegExp(`^${KEY_PREFIX}`, 'i');
+const TOKEN_EXTRACT_REGEX = new RegExp(`${KEY_PREFIX}[a-zA-Z0-9_-]{8,128}`, 'i');
 const VALID_API_KEY_HEADER_REGEX = /^[a-zA-Z0-9_-]{12,128}$/;
 
 const ALLOWED_MAGIC_LINK_HOSTS = [
@@ -40,16 +41,33 @@ export function resolveCleanApiKey(overrideRawEnvKey = undefined) {
         );
 
   const rawTrimmed = rawEnvKey.trim();
-  const apiKey = rawEnvKey
-    .replace(/[\s\r\n\u200B-\u200D\uFEFF"']+/g, '')
-    .replace(KEY_PREFIX_REGEX, KEY_PREFIX);
+  // Strip control and zero-width chars while preserving spaces so surrounding labels stay separate from the token.
+  const normalizedSource = rawEnvKey.replace(
+    /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]+/g,
+    ''
+  );
+  const tokenMatch = normalizedSource.match(TOKEN_EXTRACT_REGEX);
+  const rawMatchedToken = tokenMatch ? tokenMatch[0] : '';
+  const fallbackClean = normalizedSource
+    .replace(/^\s*[^=:]+[=:]/, '')
+    .replace(/[^\x21-\x7E]+/g, '')
+    .replace(/^["'`]+|["'`]+$/g, '');
+
+  const apiKey = (rawMatchedToken || fallbackClean).replace(KEY_PREFIX_REGEX, KEY_PREFIX);
+  const hasPrefixAmk = Boolean(tokenMatch) || KEY_PREFIX_REGEX.test(apiKey);
+  const diagnostics = {
+    length: apiKey.length,
+    hasPrefixAmk
+  };
 
   if (!apiKey) {
     return {
       ok: false,
       code: 'MISSING_SERVER_ENV',
       apiKey: '',
-      rawTrimmed
+      rawMatchedToken: '',
+      rawTrimmed,
+      diagnostics
     };
   }
   if (!VALID_API_KEY_HEADER_REGEX.test(apiKey)) {
@@ -57,14 +75,18 @@ export function resolveCleanApiKey(overrideRawEnvKey = undefined) {
       ok: false,
       code: 'INVALID_SERVER_ENV_FORMAT',
       apiKey: '',
-      rawTrimmed
+      rawMatchedToken,
+      rawTrimmed,
+      diagnostics
     };
   }
   return {
     ok: true,
     code: null,
     apiKey,
-    rawTrimmed
+    rawMatchedToken,
+    rawTrimmed,
+    diagnostics
   };
 }
 
@@ -268,14 +290,20 @@ async function parseJsonRequestBody(req) {
   }
 
   if (req.body !== undefined && req.body !== null) {
-    if (typeof req.body === 'string') {
-      if (Buffer.byteLength(req.body, 'utf8') > MAX_REQUEST_BYTES) {
+    if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
+      const byteLen = Buffer.isBuffer(req.body)
+        ? req.body.length
+        : Buffer.byteLength(req.body, 'utf8');
+      if (byteLen > MAX_REQUEST_BYTES) {
         const err = new Error('Ukuran permintaan melebihi batas maksimal 16 KB.');
         err.statusCode = 413;
         throw err;
       }
+      const rawBodyText = (Buffer.isBuffer(req.body) ? req.body.toString('utf8') : req.body).trim();
+      if (!rawBodyText) return {};
       try {
-        return req.body.trim() ? JSON.parse(req.body) : {};
+        const parsed = JSON.parse(rawBodyText);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
       } catch {
         const err = new Error('Format JSON permintaan tidak valid.');
         err.statusCode = 400;
@@ -289,12 +317,12 @@ async function parseJsonRequestBody(req) {
         err.statusCode = 413;
         throw err;
       }
-      return req.body;
+      return Array.isArray(req.body) ? {} : req.body;
     }
     return {};
   }
 
-  if (req.readable === false || req.readableEnded) {
+  if (req.readable === false || req.readableEnded || typeof req.on !== 'function') {
     return {};
   }
 
@@ -494,30 +522,39 @@ function isCacheFresh(nowMs) {
   return true;
 }
 
+function getQueryParam(req, key) {
+  const rawQueryVal = req.query?.[key];
+  const direct = Array.isArray(rawQueryVal) ? rawQueryVal[0] : rawQueryVal;
+  if (direct !== undefined && direct !== null && String(direct).trim()) {
+    return String(direct).trim();
+  }
+  try {
+    const rawUrl = String(req.url || '/');
+    const normalizedUrl =
+      rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+        ? rawUrl
+        : rawUrl.startsWith('/')
+          ? rawUrl
+          : `/${rawUrl}`;
+    const parsed = new URL(normalizedUrl, 'http://localhost');
+    return String(parsed.searchParams.get(key) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 function getActionName(req, body) {
-  const queryAction = String(req.query?.action || '').trim().toLowerCase();
+  const queryAction = getQueryParam(req, 'action').toLowerCase();
   if (queryAction) return queryAction;
   const bodyAction = String(body?.action || '').trim().toLowerCase();
   if (bodyAction) return bodyAction;
-  try {
-    const parsed = new URL(req.url || '/', 'http://localhost');
-    const urlAction = String(parsed.searchParams.get('action') || '').trim().toLowerCase();
-    if (urlAction) return urlAction;
-  } catch {}
   return req.method === 'GET' ? 'limit' : '';
 }
 
 function wantsFreshLimit(req, body) {
-  const qFresh = String(req.query?.fresh || '').trim().toLowerCase();
-  if (qFresh === '1' || qFresh === 'true') return true;
-  if (body?.fresh === true || body?.fresh === '1') return true;
-  try {
-    const parsed = new URL(req.url || '/', 'http://localhost');
-    const urlFresh = String(parsed.searchParams.get('fresh') || '').trim().toLowerCase();
-    return urlFresh === '1' || urlFresh === 'true';
-  } catch {
-    return false;
-  }
+  const queryFresh = getQueryParam(req, 'fresh').toLowerCase();
+  if (queryFresh === '1' || queryFresh === 'true') return true;
+  return body?.fresh === true || body?.fresh === '1';
 }
 
 export default async function handler(req, res) {
@@ -552,25 +589,27 @@ export default async function handler(req, res) {
   const keyInfo = resolveCleanApiKey();
   if (!keyInfo.ok) {
     if (keyInfo.code === 'INVALID_SERVER_ENV_FORMAT') {
-      console.error('[AM-PREMIUM] Format API_KEYAMPRO tidak valid untuk header HTTP.');
+      console.error('[AM-PREMIUM] Format API_KEYAMPRO tidak valid untuk header HTTP.', keyInfo.diagnostics);
       return res.status(503).json({
         success: false,
         code: 'INVALID_SERVER_ENV_FORMAT',
         checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
+        diagnostics: keyInfo.diagnostics,
         message: 'Format API_KEYAMPRO di server mengandung karakter tidak valid. Pastikan hanya menyalin kode kunci asli tanpa teks tambahan.'
       });
     }
-    console.error('[AM-PREMIUM] Environment variable kunci layanan belum terbaca di server.');
+    console.error('[AM-PREMIUM] Environment variable kunci layanan belum terbaca di server.', keyInfo.diagnostics);
     return res.status(503).json({
       success: false,
       code: 'MISSING_SERVER_ENV',
       checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
+      diagnostics: keyInfo.diagnostics,
       message: 'Layanan sedang dalam konfigurasi server (Environment Variable API_KEYAMPRO belum terbaca di server).'
     });
   }
 
   const apiKey = keyInfo.apiKey;
-  const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
+  const redactSecrets = [keyInfo.apiKey, keyInfo.rawMatchedToken, keyInfo.rawTrimmed].filter(Boolean);
   const action = getActionName(req, parsedBody);
   const nowMs = Date.now();
   const identity = resolveDeviceIdentity(req, parsedBody);
