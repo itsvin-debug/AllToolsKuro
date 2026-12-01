@@ -40,6 +40,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const [limitData, setLimitData] = useState(null);
   const [limitLoading, setLimitLoading] = useState(true);
   const [limitError, setLimitError] = useState('');
+  const [limitErrorMeta, setLimitErrorMeta] = useState(null);
   const [serverDeviceLocked, setServerDeviceLocked] = useState(false);
   const [serverUnlockAt, setServerUnlockAt] = useState(null);
   const [storedActivation, setStoredActivation] = useState(() => loadStoredAmActivation());
@@ -77,6 +78,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     async ({ silent = false } = {}) => {
       if (!silent) setLimitLoading(true);
       setLimitError('');
+      setLimitErrorMeta(null);
       try {
         const res = await fetchAmLimitStatus(deviceId);
         applyServerTimeOffset(res.serverNow);
@@ -90,6 +92,14 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         setStoredActivation(activeLocal);
       } catch (err) {
         setLimitError(err.message || 'Gagal memuat status kuota server.');
+        if (err.data?.code === 'MISSING_SERVER_ENV') {
+          setLimitErrorMeta({
+            code: 'MISSING_SERVER_ENV',
+            checkedVars: Array.isArray(err.data.checkedVars)
+              ? err.data.checkedVars
+              : ['API_KEYAMPRO', 'DSMOTION_API_KEY']
+          });
+        }
       } finally {
         if (!silent) setLimitLoading(false);
       }
@@ -431,18 +441,26 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         )}
 
         {!limitLoading && limitError && !limitData && (
-          <div className="p-3.5 rounded-lg border-2 border-black bg-red-50 text-red-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold">
-              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-              <span>{limitError}</span>
+          <div className="p-3.5 rounded-lg border-2 border-black bg-red-50 text-red-950 flex flex-col gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold min-w-0">
+                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                <span className="break-words">{limitError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadQuotaAndLockStatus()}
+                className="min-h-[44px] px-4 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shrink-0 shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+              >
+                Coba Muat Ulang
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => loadQuotaAndLockStatus()}
-              className="min-h-[44px] px-4 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shrink-0 shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
-            >
-              Coba Muat Ulang
-            </button>
+            {limitErrorMeta?.code === 'MISSING_SERVER_ENV' && (
+              <div className="rounded-md border border-black/30 bg-white px-3 py-2 text-[11px] font-mono text-black break-words">
+                <span className="font-black">Diagnostik ({limitErrorMeta.code}):</span>{' '}
+                Variabel diperiksa: {limitErrorMeta.checkedVars.join(', ')}. Pastikan Environment Variable aktif pada Scope Production di Vercel lalu jalankan Redeploy.
+              </div>
+            )}
           </div>
         )}
 

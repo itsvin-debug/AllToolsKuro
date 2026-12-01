@@ -157,6 +157,10 @@
       "destination": "/api/chat"
     },
     {
+      "source": "/api/am-premium",
+      "destination": "/api/am-premium"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

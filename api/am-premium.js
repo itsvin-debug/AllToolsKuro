@@ -26,7 +26,12 @@ const deviceLockMap = new Map();
 const sendCooldownMap = new Map();
 
 function readApiKey() {
-  const apiKey = (process.env.API_KEYAMPRO || process.env.DSMOTION_API_KEY || '').trim();
+  const apiKey = (
+    process.env.API_KEYAMPRO ||
+    process.env.DSMOTION_API_KEY ||
+    process.env.AM_PREMIUM_API_KEY ||
+    ''
+  ).trim();
   return apiKey;
 }
 
@@ -479,9 +484,12 @@ export default async function handler(req, res) {
 
   const apiKey = readApiKey();
   if (!apiKey) {
+    console.error('[AM-PREMIUM] Environment variable kunci layanan belum terbaca di server.');
     return res.status(503).json({
       success: false,
-      message: 'Layanan sedang dalam konfigurasi server.'
+      code: 'MISSING_SERVER_ENV',
+      checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
+      message: 'Layanan sedang dalam konfigurasi server (Environment Variable API_KEYAMPRO belum terbaca di server).'
     });
   }
 
