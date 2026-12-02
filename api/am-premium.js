@@ -393,20 +393,149 @@ function isJakyPositive(data) {
   return data.status === true || data.success === true;
 }
 
+function tryParseEmbeddedJson(text) {
+  const str = String(text || '').trim();
+  if (!str) return null;
+  if (str.startsWith('{') || str.startsWith('[')) {
+    try {
+      return JSON.parse(str);
+    } catch {}
+  }
+  const objStart = str.indexOf('{');
+  const objEnd = str.lastIndexOf('}');
+  if (objStart >= 0 && objEnd > objStart) {
+    try {
+      return JSON.parse(str.slice(objStart, objEnd + 1));
+    } catch {}
+  }
+  return null;
+}
+
+function unwrapUpstreamMessageText(rawText, parsedJson, redactSecrets = []) {
+  let currentObj = parsedJson && typeof parsedJson === 'object' ? parsedJson : null;
+  let currentStr = typeof rawText === 'string' ? rawText : '';
+
+  for (let depth = 0; depth < 3; depth++) {
+    if (currentObj) {
+      const candidate =
+        currentObj?.error?.message ||
+        currentObj?.error?.errors?.[0]?.message ||
+        currentObj?.result?.error?.message ||
+        currentObj?.result?.message ||
+        currentObj?.message ||
+        currentObj?.msg ||
+        (typeof currentObj?.error === 'string' ? currentObj.error : '');
+
+      if (candidate && typeof candidate === 'string') {
+        const nested = tryParseEmbeddedJson(candidate);
+        if (nested && typeof nested === 'object') {
+          currentObj = nested;
+          currentStr = candidate;
+          continue;
+        }
+        return redactSecret(candidate.replace(/\s+/g, ' ').trim(), redactSecrets);
+      }
+      if (candidate && typeof candidate === 'object') {
+        currentObj = candidate;
+        continue;
+      }
+    }
+
+    const parsedFromRaw = tryParseEmbeddedJson(currentStr);
+    if (parsedFromRaw && typeof parsedFromRaw === 'object') {
+      currentObj = parsedFromRaw;
+      currentStr = '';
+      continue;
+    }
+    break;
+  }
+
+  const compact = String(currentStr || '').replace(/\s+/g, ' ').trim();
+  if (!compact || /<html|<!doctype/i.test(compact)) return '';
+  if (compact.startsWith('{') || compact.startsWith('[')) return '';
+  return redactSecret(compact.slice(0, 260), redactSecrets);
+}
+
+export function extractCleanUpstreamError(rawText, parsedJson, redactSecrets = []) {
+  const unwrapped = unwrapUpstreamMessageText(rawText, parsedJson, redactSecrets);
+  const rawBlob = redactSecret(
+    [
+      unwrapped,
+      parsedJson?.error?.message,
+      parsedJson?.error?.errors?.[0]?.message,
+      parsedJson?.msg,
+      parsedJson?.message,
+      typeof rawText === 'string' ? rawText : ''
+    ]
+      .filter(Boolean)
+      .join(' '),
+    redactSecrets
+  );
+
+  if (/QUOTA_EXCEEDED|Email quota exceeded|email_quota_exceeded/i.test(rawBlob)) {
+    return {
+      code: 'FIREBASE_EMAIL_QUOTA_EXCEEDED',
+      httpStatus: 429,
+      message:
+        'Kuota kirim email login dari server Web Alight Motion sedang penuh hari ini. Gunakan cara cepat: minta email Magic Link lewat aplikasi Alight Motion di HP, salin URL-nya, lalu langsung tempel di Langkah 2 (atau gunakan Mode 2: Akun VIP Instan).'
+    };
+  }
+
+  if (/INVALID_OOB_CODE/i.test(rawBlob)) {
+    return {
+      code: 'FIREBASE_INVALID_OOB_CODE',
+      httpStatus: 400,
+      message:
+        'Magic Link tidak valid, sudah kadaluarsa, atau sudah pernah terpakai. Minta email Magic Link yang BARU dari aplikasi Alight Motion di HP, salin URL-nya TANPA diklik, lalu segera tempel di sini dalam waktu kurang dari 10 menit.'
+    };
+  }
+
+  if (/EXPIRED_OOB_CODE/i.test(rawBlob)) {
+    return {
+      code: 'FIREBASE_EXPIRED_OOB_CODE',
+      httpStatus: 400,
+      message:
+        'Masa berlaku Magic Link sudah habis. Silakan minta email login baru dan tempel link-nya segera.'
+    };
+  }
+
+  if (/USER_DISABLED|EMAIL_NOT_FOUND|USER_NOT_FOUND/i.test(rawBlob)) {
+    return {
+      code: 'FIREBASE_ACCOUNT_ERROR',
+      httpStatus: 400,
+      message:
+        'Akun Gmail tersebut bermasalah atau belum terdaftar di Alight Motion. Gunakan akun Gmail baru yang aktif.'
+    };
+  }
+
+  if (/daily request quota|quota reached/i.test(rawBlob)) {
+    return {
+      code: 'DAILY_QUOTA_EXHAUSTED',
+      httpStatus: 429,
+      message:
+        'Kuota permintaan harian (100 limit) telah habis. Layanan otomatis terbuka kembali pada 00:00 WIB.'
+    };
+  }
+
+  if (/api key is missing|invalid or inactive api key/i.test(rawBlob)) {
+    return {
+      code: 'INVALID_JAKY_API_KEY',
+      httpStatus: 401,
+      message:
+        'Autentikasi API Jaky.dev ditolak. Periksa Environment Variable JAKY_API_KEY di Vercel / server.'
+    };
+  }
+
+  return {
+    code: null,
+    httpStatus: null,
+    message: unwrapped
+  };
+}
+
 function extractJakyMessage(upstream, redactSecrets) {
   if (!upstream) return '';
-  if (upstream.isJson) {
-    const msg =
-      upstream.data?.msg ||
-      upstream.data?.message ||
-      upstream.data?.error ||
-      upstream.data?.result?.message ||
-      '';
-    return redactSecret(msg, redactSecrets);
-  }
-  const compact = String(upstream.rawText || '').replace(/\s+/g, ' ').trim();
-  if (!compact || /<html|<!doctype/i.test(compact)) return '';
-  return redactSecret(compact.slice(0, 220), redactSecrets);
+  return unwrapUpstreamMessageText(upstream.rawText, upstream.data, redactSecrets);
 }
 
 function buildJakyEndpointUrl(endpointPath, apiKey) {
@@ -550,21 +679,33 @@ export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = 
 
 function buildFriendlyJakyError(upstream, fallbackContextMsg) {
   const status = Number(upstream?.status || 502);
-  const rawMsg = extractJakyMessage(upstream, upstream?.redactSecrets);
-  const lower = rawMsg.toLowerCase();
+  const parsedClean = extractCleanUpstreamError(
+    upstream?.rawText || '',
+    upstream?.data || {},
+    upstream?.redactSecrets || []
+  );
 
+  if (parsedClean.code) {
+    return {
+      httpStatus: parsedClean.httpStatus || (status >= 400 ? status : 400),
+      code: parsedClean.code,
+      message: parsedClean.message
+    };
+  }
+
+  const rawMsg = parsedClean.message || '';
   let code = 'JAKY_UPSTREAM_ERROR';
   let httpStatus = status >= 400 ? status : 502;
   let message = rawMsg || fallbackContextMsg;
 
   if (status === 400) {
     code = 'INVALID_PARAMETERS';
-    message = rawMsg || 'Parameter email atau Magic Link tidak valid.';
-  } else if (status === 429 || /daily request quota|quota reached/i.test(lower)) {
+    message = rawMsg || fallbackContextMsg || 'Parameter email atau Magic Link tidak valid.';
+  } else if (status === 429) {
     code = 'DAILY_QUOTA_EXHAUSTED';
     httpStatus = 429;
     message = 'Kuota permintaan harian (100 limit) telah habis. Layanan otomatis terbuka kembali pada 00:00 WIB.';
-  } else if (status === 401 || status === 403 || /api key is missing|invalid or inactive api key/i.test(lower)) {
+  } else if (status === 401 || status === 403) {
     code = 'INVALID_JAKY_API_KEY';
     message = rawMsg
       ? `${rawMsg} Periksa Environment Variable JAKY_API_KEY di Vercel / server.`

@@ -61,7 +61,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const [isVerifying, setIsVerifying] = useState(false);
   const [isGeneratingBulk, setIsGeneratingBulk] = useState(false);
   const [sendCooldownSec, setSendCooldownSec] = useState(0);
-  const [step1Status, setStep1Status] = useState({ type: '', message: '' });
+  const [step1Status, setStep1Status] = useState({ type: '', code: '', message: '' });
   const [step2Status, setStep2Status] = useState({ type: '', code: '', message: '' });
   const [bulkStatus, setBulkStatus] = useState({ type: '', message: '' });
   const [copiedField, setCopiedField] = useState('');
@@ -264,7 +264,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
       if (quotaSummary.isDeviceLocked || isGlobalQuotaEmpty || sendCooldownSec > 0) return;
 
       setIsSending(true);
-      setStep1Status({ type: '', message: '' });
+      setStep1Status({ type: '', code: '', message: '' });
       setStep2Status({ type: '', code: '', message: '' });
 
       try {
@@ -275,6 +275,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         setSendCooldownSec(Number(res.cooldownSec) || 15);
         setStep1Status({
           type: 'success',
+          code: '',
           message: res.message || `Magic Link dikirim ke ${normalizedGmail}. Cek Kotak Masuk atau Spam Gmail.`
         });
         onShowToast?.({ type: 'success', message: 'Magic Link Alight Motion berhasil dikirim.' });
@@ -293,11 +294,20 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         if (Number(err.data?.cooldownSec) > 0) {
           setSendCooldownSec(Number(err.data.cooldownSec));
         }
+        const errCode = String(err.data?.code || '');
+        const msgText = err.message || 'Gagal mengirim Magic Link.';
         setStep1Status({
           type: 'error',
-          message: err.message || 'Gagal mengirim Magic Link.'
+          code: errCode,
+          message: msgText
         });
-        onShowToast?.({ type: 'error', message: err.message || 'Gagal mengirim Magic Link.' });
+        onShowToast?.({
+          type: errCode === 'FIREBASE_EMAIL_QUOTA_EXCEEDED' ? 'warning' : 'error',
+          message:
+            errCode === 'FIREBASE_EMAIL_QUOTA_EXCEEDED'
+              ? 'Kuota email Web AM penuh. Gunakan link app HP ke Langkah 2 atau Mode 2 Instan.'
+              : msgText.slice(0, 140)
+        });
       } finally {
         setIsSending(false);
       }
@@ -476,7 +486,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   }, [authMode]);
 
   return (
-    <div className="w-full max-w-3xl mx-auto px-3.5 sm:px-6 py-4 sm:py-8 flex flex-col gap-4 overflow-x-hidden">
+    <div className="w-full max-w-3xl mx-auto px-3.5 sm:px-6 pt-4 pb-24 sm:pt-8 sm:pb-24 flex flex-col gap-4 overflow-x-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <CosmicBackButton onBack={onBack} />
         <span className="text-[11px] font-mono font-black px-2.5 py-1 rounded-md border-2 border-black bg-amber-200 text-black shadow-[2px_2px_0px_#000000]">
@@ -535,20 +545,22 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         {!limitLoading && limitError && !limitData && (
           <div
             role="alert"
-            className={`p-3.5 rounded-lg border-2 border-black flex flex-col gap-3 ${
+            className={`p-3.5 rounded-lg border-2 border-black flex flex-col gap-3 overflow-hidden min-w-0 ${
               limitErrorMeta?.code === 'MISSING_SERVER_ENV'
                 ? 'bg-amber-50 text-amber-950'
                 : 'bg-red-50 text-red-950'
             }`}
           >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+              <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold leading-relaxed min-w-0 flex-1">
                 <AlertTriangle
                   className={`w-4 h-4 shrink-0 mt-0.5 ${
                     limitErrorMeta?.code === 'MISSING_SERVER_ENV' ? 'text-amber-900' : 'text-red-700'
                   }`}
                 />
-                <span className="break-words">{limitError}</span>
+                <span className="break-words overflow-hidden [overflow-wrap:anywhere] min-w-0 flex-1">
+                  {limitError}
+                </span>
               </div>
               <button
                 type="button"
@@ -559,7 +571,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               </button>
             </div>
             {limitErrorMeta?.code === 'MISSING_SERVER_ENV' && (
-              <div className="rounded-md border border-black/30 bg-white px-3 py-2 text-[11px] font-mono text-black break-words">
+              <div className="rounded-md border border-black/30 bg-white px-3 py-2 text-[11px] font-mono text-black break-words overflow-hidden [overflow-wrap:anywhere]">
                 <span className="font-black">Status Env ({limitErrorMeta.code}):</span>{' '}
                 Variabel diperiksa: {limitErrorMeta.checkedVars.join(', ')}. Pastikan salah satu terisi pada Environment Variables Vercel (Production) dan backend lokal, lalu lakukan Redeploy.
               </div>
@@ -879,7 +891,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
                 value={gmail}
                 onChange={(e) => {
                   setGmail(e.target.value);
-                  if (step1Status.message) setStep1Status({ type: '', message: '' });
+                  if (step1Status.message) setStep1Status({ type: '', code: '', message: '' });
                 }}
                 placeholder="contoh@gmail.com"
                 className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg border-2 border-black bg-white text-black text-base sm:text-sm font-semibold placeholder:text-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
@@ -914,21 +926,85 @@ export default function AmPremiumView({ onBack, onShowToast }) {
             </button>
 
             {step1Status.message && (
-              <div
-                role="status"
-                className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold flex items-start gap-2 ${
-                  step1Status.type === 'success'
-                    ? 'bg-emerald-50 text-emerald-950'
-                    : 'bg-red-50 text-red-950'
-                }`}
-              >
-                {step1Status.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
-                )}
-                <span className="break-words">{step1Status.message}</span>
-              </div>
+              step1Status.code === 'FIREBASE_EMAIL_QUOTA_EXCEEDED' ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border-2 border-black bg-amber-50 p-3.5 text-amber-950 flex flex-col gap-3 overflow-hidden min-w-0 shadow-[2px_2px_0px_#000000]"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-900 stroke-[2.3]" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs sm:text-sm font-black text-black leading-snug">
+                        Kuota Kirim Email Web Alight Motion Penuh
+                      </p>
+                      <p className="text-xs sm:text-sm font-semibold text-amber-950 mt-1 leading-relaxed break-words overflow-hidden [overflow-wrap:anywhere]">
+                        {step1Status.message}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2 text-xs leading-relaxed">
+                    <div className="rounded-lg border border-black/25 bg-white p-2.5 text-neutral-900 break-words overflow-hidden">
+                      <p className="font-black text-black">Cara 1 (Pakai Gmail Sendiri):</p>
+                      <p className="mt-0.5">
+                        Minta link login baru lewat aplikasi Alight Motion di HP, salin URL di Gmail tanpa membukanya, lalu langsung tempel ke Langkah 2 di bawah.
+                      </p>
+                    </div>
+
+                    <div className="rounded-lg border border-black/25 bg-white p-2.5 flex flex-col gap-2 text-neutral-900 break-words overflow-hidden">
+                      <div>
+                        <p className="font-black text-black">Cara 2 (1x Klik Tanpa Gmail):</p>
+                        <p className="mt-0.5">
+                          Langsung buat akun Alight Motion 1-Year VIP baru tanpa menunggu email.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveMode('instant');
+                            setBulkStatus({ type: '', message: '' });
+                            if (typeof window !== 'undefined') {
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }
+                          }}
+                          className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-lg border-2 border-black bg-emerald-400 hover:bg-emerald-500 text-black font-black text-xs cursor-pointer shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+                        >
+                          Pindah ke Mode 2: Akun VIP Instan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            step2CardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            linkInputRef.current?.focus();
+                          }}
+                          className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+                        >
+                          Langsung ke Langkah 2
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  role={step1Status.type === 'error' ? 'alert' : 'status'}
+                  className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold leading-relaxed flex items-start gap-2 overflow-hidden min-w-0 ${
+                    step1Status.type === 'success'
+                      ? 'bg-emerald-50 text-emerald-950'
+                      : 'bg-red-50 text-red-950'
+                  }`}
+                >
+                  {step1Status.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+                  )}
+                  <span className="break-words overflow-hidden [overflow-wrap:anywhere] min-w-0 flex-1">
+                    {step1Status.message}
+                  </span>
+                </div>
+              )
             )}
           </form>
 
@@ -976,7 +1052,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
                 value={gmail}
                 onChange={(e) => {
                   setGmail(e.target.value);
-                  if (step1Status.message) setStep1Status({ type: '', message: '' });
+                  if (step1Status.message) setStep1Status({ type: '', code: '', message: '' });
                   if (step2Status.message) setStep2Status({ type: '', code: '', message: '' });
                 }}
                 placeholder="contoh@gmail.com (sinkron 2 arah dengan Langkah 1)"
@@ -1065,7 +1141,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
             {step2Status.message && (
               <div
                 role={step2Status.type === 'error' ? 'alert' : 'status'}
-                className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold flex items-start gap-2 min-w-0 ${
+                className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold leading-relaxed flex items-start gap-2 overflow-hidden min-w-0 ${
                   step2Status.type === 'success'
                     ? 'bg-emerald-50 text-emerald-950'
                     : 'bg-red-50 text-red-950'
@@ -1076,7 +1152,9 @@ export default function AmPremiumView({ onBack, onShowToast }) {
                 ) : (
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
                 )}
-                <span className="break-words min-w-0 flex-1">{step2Status.message}</span>
+                <span className="break-words overflow-hidden [overflow-wrap:anywhere] min-w-0 flex-1">
+                  {step2Status.message}
+                </span>
               </div>
             )}
           </form>
@@ -1125,7 +1203,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
           {bulkStatus.message && (
             <div
               role={bulkStatus.type === 'error' ? 'alert' : 'status'}
-              className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold flex items-start gap-2 min-w-0 ${
+              className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold leading-relaxed flex items-start gap-2 overflow-hidden min-w-0 ${
                 bulkStatus.type === 'success'
                   ? 'bg-emerald-50 text-emerald-950'
                   : 'bg-red-50 text-red-950'
@@ -1136,7 +1214,9 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               ) : (
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
               )}
-              <span className="break-words min-w-0 flex-1">{bulkStatus.message}</span>
+              <span className="break-words overflow-hidden [overflow-wrap:anywhere] min-w-0 flex-1">
+                {bulkStatus.message}
+              </span>
             </div>
           )}
         </section>
