@@ -21,7 +21,8 @@ import {
   getOrCreateAmDeviceId,
   normalizeGmailInput,
   isValidGmailAddress,
-  isValidAlightMotionMagicLink,
+  sanitizeMagicLinkInput,
+  validateMagicLinkDetails,
   loadStoredAmActivation,
   saveStoredAmActivation,
   clearStoredAmActivation,
@@ -58,11 +59,12 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const [sendCooldownSec, setSendCooldownSec] = useState(0);
   const [step1Status, setStep1Status] = useState({ type: '', message: '' });
   const [emailQuotaNotice, setEmailQuotaNotice] = useState(null);
-  const [step2Status, setStep2Status] = useState({ type: '', message: '' });
+  const [step2Status, setStep2Status] = useState({ type: '', code: '', message: '' });
   const [copiedOrder, setCopiedOrder] = useState(false);
 
   const serverOffsetRef = useRef(0);
   const autoRefreshedCycleRef = useRef('');
+  const step2GmailInputRef = useRef(null);
   const linkInputRef = useRef(null);
   const step2CardRef = useRef(null);
 
@@ -192,14 +194,26 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const normalizedGmail = normalizeGmailInput(gmail);
   const gmailHasValue = normalizedGmail.length > 0;
   const isGmailValid = isValidGmailAddress(normalizedGmail);
-  const trimmedLink = magicLink.trim();
-  const linkHasValue = trimmedLink.length > 0;
-  const isMagicLinkValid = isValidAlightMotionMagicLink(trimmedLink);
+  const cleanedLink = sanitizeMagicLinkInput(magicLink);
+  const linkValidation = useMemo(() => validateMagicLinkDetails(cleanedLink), [cleanedLink]);
+  const linkHasValue = cleanedLink.length > 0;
+  const isMagicLinkValid = linkValidation.valid;
   const isGlobalQuotaEmpty = Boolean(limitData) && quotaSummary.totalLeft <= 0;
   const emailResetSchedule = useMemo(
     () => getAmEmailResetSchedule(nowMs + serverOffsetRef.current),
     [nowMs]
   );
+
+  const focusStep2Entry = useCallback(() => {
+    step2CardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      if (!isGmailValid) {
+        step2GmailInputRef.current?.focus();
+      } else {
+        linkInputRef.current?.focus();
+      }
+    }, 150);
+  }, [isGmailValid]);
 
   const canSubmitSend =
     !limitLoading &&
@@ -234,7 +248,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
       setIsSending(true);
       setStep1Status({ type: '', message: '' });
       setEmailQuotaNotice(null);
-      setStep2Status({ type: '', message: '' });
+      setStep2Status({ type: '', code: '', message: '' });
 
       try {
         const res = await requestAmMagicLink({ gmail: normalizedGmail, deviceId });
@@ -299,9 +313,10 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const handlePasteMagicLink = useCallback(async () => {
     const res = await readClipboardText();
     if (res.success && res.text) {
-      setMagicLink(res.text);
-      setStep2Status({ type: '', message: '' });
-      onShowToast?.({ type: 'success', message: 'URL Magic Link ditempel dari clipboard.' });
+      const cleaned = sanitizeMagicLinkInput(res.text);
+      setMagicLink(cleaned);
+      setStep2Status({ type: '', code: '', message: '' });
+      onShowToast?.({ type: 'success', message: 'URL Magic Link ditempel dan dirapikan dari clipboard.' });
       linkInputRef.current?.focus();
       return;
     }
@@ -314,7 +329,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
 
   const handleClearMagicLink = useCallback(() => {
     setMagicLink('');
-    setStep2Status({ type: '', message: '' });
+    setStep2Status({ type: '', code: '', message: '' });
     linkInputRef.current?.focus();
   }, []);
 
@@ -324,26 +339,30 @@ export default function AmPremiumView({ onBack, onShowToast }) {
       if (!isGmailValid) {
         setStep2Status({
           type: 'error',
-          message: 'Pastikan alamat Gmail di Langkah 1 sudah diisi dengan format @gmail.com.'
+          code: 'VERIF_INVALID_GMAIL',
+          message: 'Isi Gmail Tujuan Aktivasi dengan alamat @gmail.com yang aktif.'
         });
+        step2GmailInputRef.current?.focus();
         return;
       }
       if (!isMagicLinkValid) {
         setStep2Status({
           type: 'error',
-          message: 'Magic Link wajib diawali https:// dan berasal dari domain autentikasi Alight Motion.'
+          code: 'VERIF_INVALID_LINK',
+          message: linkValidation.message || 'Magic Link wajib diawali https:// dari domain Alight Motion dan menyertakan parameter oobCode= atau link=.'
         });
+        linkInputRef.current?.focus();
         return;
       }
       if (quotaSummary.isDeviceLocked || isGlobalQuotaEmpty) return;
 
       setIsVerifying(true);
-      setStep2Status({ type: '', message: '' });
+      setStep2Status({ type: '', code: '', message: '' });
 
       try {
         const res = await verifyAmMagicLink({
           gmail: normalizedGmail,
-          link: trimmedLink,
+          link: cleanedLink,
           deviceId
         });
 
@@ -360,6 +379,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         setMagicLink('');
         setStep2Status({
           type: 'success',
+          code: '',
           message: res.message || 'Status Alight Motion 1-Year VIP Pro berhasil diaktifkan.'
         });
         onShowToast?.({ type: 'success', message: 'Aktivasi 1-Year VIP Pro berhasil!' });
@@ -371,6 +391,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         }
         setStep2Status({
           type: 'error',
+          code: String(err.data?.code || ''),
           message: err.message || 'Verifikasi Magic Link gagal.'
         });
         onShowToast?.({ type: 'error', message: err.message || 'Verifikasi Magic Link gagal.' });
@@ -381,10 +402,11 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     [
       isGmailValid,
       isMagicLinkValid,
+      linkValidation.message,
       quotaSummary.isDeviceLocked,
       isGlobalQuotaEmpty,
       normalizedGmail,
-      trimmedLink,
+      cleanedLink,
       deviceId,
       onShowToast
     ]
@@ -610,16 +632,16 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               </p>
               <ol className="space-y-2">
                 <li className="rounded-lg border border-black/25 bg-white p-2.5">
-                  <span className="font-black text-black">1.</span> Masukkan alamat Gmail Anda di <strong>Langkah 1</strong> lalu tekan <strong>Kirim Magic Link</strong>.
+                  <span className="font-black text-black">1.</span> Masukkan alamat Gmail di <strong>Langkah 1</strong> lalu tekan <strong>Kirim Magic Link</strong>. Jika pengiriman via web sedang penuh, Anda tetap bisa langsung meminta email login dari aplikasi <strong>Alight Motion di HP</strong> (pilih <em>Masuk dengan Email</em>) lalu langsung menuju <strong>Langkah 2</strong>.
                 </li>
                 <li className="rounded-lg border border-black/25 bg-white p-2.5">
-                  <span className="font-black text-black">2.</span> Buka aplikasi Gmail (cek Kotak Masuk atau folder Spam) dan cari email masuk dari <strong>Alight Motion</strong>.
+                  <span className="font-black text-black">2.</span> Buka aplikasi Gmail (cek Kotak Masuk atau folder Spam) dan cari email masuk dari <strong>Alight Motion</strong> / <strong>Alight Creative</strong>.
                 </li>
                 <li className="rounded-lg border-2 border-black bg-amber-50 p-2.5">
                   <span className="font-black text-black">3. PENTING:</span> Jangan langsung mengklik tombol login di email! <strong>Tekan & tahan</strong> tombol/link autentikasi tersebut lalu pilih <strong>Salin URL (Copy Link)</strong>.
                 </li>
                 <li className="rounded-lg border border-black/25 bg-white p-2.5">
-                  <span className="font-black text-black">4.</span> Kembali ke halaman ini, tempel link di <strong>Langkah 2</strong>, lalu tekan <strong>Aktifkan AM Premium (Pakai 1 Limit)</strong>. Setelah status <strong>ACTIVE (1-Year VIP Pro)</strong> muncul, login ke aplikasi Alight Motion memakai Gmail tersebut.
+                  <span className="font-black text-black">4.</span> Kembali ke halaman ini, isi/pastikan Gmail Tujuan Aktivasi serta tempel link di <strong>Langkah 2</strong>, lalu tekan <strong>Aktifkan AM Premium (Pakai 1 Limit)</strong>. Setelah status <strong>ACTIVE (1-Year VIP Pro)</strong> muncul, login ke aplikasi Alight Motion memakai Gmail tersebut.
                 </li>
               </ol>
             </div>
@@ -810,20 +832,19 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               </div>
             </div>
 
-            <div className="rounded-lg border border-black/25 bg-white p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="rounded-lg border-2 border-black bg-white p-3 flex flex-col gap-2.5">
               <p className="text-xs font-semibold text-neutral-900 leading-relaxed">
-                Sudah terlanjur menerima email dari Alight Motion sebelumnya? Langsung salin tautannya dan tempel di Langkah 2 di bawah.
+                <strong>Alternatif Cepat:</strong> Buka aplikasi Alight Motion di HP → pilih Masuk dengan Email → buka email dari Alight Creative di Gmail → tekan & tahan tombol &apos;Login ke Alight Creative&apos; lalu pilih Salin URL (JANGAN dibuka di aplikasi AM), kemudian tempel langsung di Langkah 2 di bawah.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  step2CardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  linkInputRef.current?.focus();
-                }}
-                className="min-h-[44px] px-3 py-2 rounded-lg border-2 border-black bg-black text-white font-bold text-xs shrink-0 cursor-pointer hover:bg-neutral-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
-              >
-                Lanjut ke Langkah 2
-              </button>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={focusStep2Entry}
+                  className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-lg border-2 border-black bg-black text-white font-bold text-xs shrink-0 cursor-pointer hover:bg-neutral-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+                >
+                  Langsung ke Langkah 2
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -847,29 +868,64 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         )}
       </form>
 
-      {/* Langkah 2: Tempel Magic Link & Verifikasi Aktivasi */}
+      {/* Langkah 2: Tempel Magic Link & Verifikasi Aktivasi (Mandiri tanpa tergantung Langkah 1) */}
       <form
         ref={step2CardRef}
         onSubmit={handleVerifyMagicLink}
         className="rounded-xl border-2 border-black bg-white p-4 sm:p-5 shadow-[3px_3px_0px_#000000] flex flex-col gap-3"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="px-2 py-0.5 rounded border-2 border-black bg-amber-300 text-black text-[11px] font-mono font-black shrink-0">
-              LANGKAH 2
-            </span>
-            <h2 className="text-sm sm:text-base font-black text-black">
-              Tempel Magic Link & Aktivasi
-            </h2>
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2 py-0.5 rounded border-2 border-black bg-amber-300 text-black text-[11px] font-mono font-black shrink-0">
+                LANGKAH 2
+              </span>
+              <h2 className="text-sm sm:text-base font-black text-black">
+                Tempel Magic Link & Aktivasi
+              </h2>
+            </div>
+            <p className="text-xs text-neutral-700 mt-1 font-medium leading-relaxed">
+              Dapat langsung dipakai mandiri menggunakan Gmail serta Magic Link dari aplikasi Alight Motion di HP tanpa harus sukses di Langkah 1.
+            </p>
           </div>
-          <Link2 className="w-4 h-4 text-black shrink-0" />
+          <Link2 className="w-4 h-4 text-black shrink-0 mt-1" />
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-black/25 bg-neutral-50 px-3 py-2 text-xs">
-          <span className="font-bold text-neutral-700">Gmail Terhubung:</span>
-          <span className="font-mono font-black text-black break-all">
-            {isGmailValid ? normalizedGmail : 'Belum diisi pada Langkah 1'}
-          </span>
+        <div className="flex flex-col gap-1.5 rounded-lg border-2 border-black/20 bg-neutral-50 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="am-step2-gmail-input" className="text-xs font-bold text-black">
+              Gmail Tujuan Aktivasi
+            </label>
+            <span
+              className={`text-[11px] font-mono font-black px-2 py-0.5 rounded border border-black ${
+                isGmailValid
+                  ? 'bg-emerald-200 text-black'
+                  : 'bg-amber-200 text-black'
+              }`}
+            >
+              {isGmailValid ? 'Tersinkron & Valid' : 'Wajib Diisi'}
+            </span>
+          </div>
+          <input
+            ref={step2GmailInputRef}
+            id="am-step2-gmail-input"
+            type="email"
+            inputMode="email"
+            autoComplete="email"
+            value={gmail}
+            onChange={(e) => {
+              setGmail(e.target.value);
+              if (step1Status.message) setStep1Status({ type: '', message: '' });
+              if (step2Status.message) setStep2Status({ type: '', code: '', message: '' });
+            }}
+            placeholder="contoh@gmail.com (sinkron otomatis dengan Langkah 1)"
+            className="w-full min-h-[44px] px-3 py-2 rounded-lg border-2 border-black bg-white text-black text-base sm:text-sm font-semibold placeholder:text-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+          />
+          {gmailHasValue && !isGmailValid && (
+            <p className="text-xs font-bold text-red-800">
+              Gunakan alamat @gmail.com yang valid sesuai akun penerima Magic Link.
+            </p>
+          )}
         </div>
 
         <div className="flex flex-col gap-1.5">
@@ -878,7 +934,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
               URL Magic Link dari Email Alight Motion
             </label>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handlePasteMagicLink}
@@ -906,17 +962,26 @@ export default function AmPremiumView({ onBack, onShowToast }) {
             id="am-magic-link-input"
             rows={3}
             value={magicLink}
+            onPaste={(e) => {
+              const pasted = e.clipboardData?.getData('text');
+              if (pasted !== undefined) {
+                e.preventDefault();
+                setMagicLink(sanitizeMagicLinkInput(pasted));
+                if (step2Status.message) setStep2Status({ type: '', code: '', message: '' });
+              }
+            }}
             onChange={(e) => {
-              setMagicLink(e.target.value);
-              if (step2Status.message) setStep2Status({ type: '', message: '' });
+              setMagicLink(sanitizeMagicLinkInput(e.target.value));
+              if (step2Status.message) setStep2Status({ type: '', code: '', message: '' });
             }}
             placeholder="https://alight-creative.firebaseapp.com/__/auth/links?link=..."
             className="w-full min-h-[96px] p-3 rounded-lg border-2 border-black bg-white text-black text-base sm:text-sm font-mono break-all placeholder:text-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
           />
 
           {linkHasValue && !isMagicLinkValid && (
-            <p className="text-xs font-bold text-red-800">
-              Link harus diawali https:// dan menggunakan domain autentikasi Alight Motion (firebaseapp.com / alightcreative.com).
+            <p className="text-xs font-bold text-red-800 break-words">
+              {linkValidation.message ||
+                'Link harus diawali https:// dari domain Alight Motion / Firebase serta memuat token autentikasi (oobCode= atau link=).'}
             </p>
           )}
           {isMagicLinkValid && (
@@ -943,19 +1008,33 @@ export default function AmPremiumView({ onBack, onShowToast }) {
 
         {step2Status.message && (
           <div
-            role="status"
-            className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold flex items-start gap-2 ${
+            role={step2Status.type === 'error' ? 'alert' : 'status'}
+            className={`rounded-lg border-2 border-black p-3 text-xs sm:text-sm font-semibold flex flex-col gap-2 min-w-0 ${
               step2Status.type === 'success'
                 ? 'bg-emerald-50 text-emerald-950'
                 : 'bg-red-50 text-red-950'
             }`}
           >
-            {step2Status.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+            <div className="flex items-start gap-2 min-w-0">
+              {step2Status.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+              )}
+              <span className="break-words min-w-0 flex-1">{step2Status.message}</span>
+            </div>
+
+            {step2Status.code === 'VERIF_UPSTREAM_UNAVAILABLE' && (
+              <p className="text-xs font-medium text-red-950 bg-white/80 rounded-md border border-black/20 px-2.5 py-2 leading-relaxed">
+                Catatan: Jika Anda menyalin link dari aplikasi Alight Motion Android dan terus ditolak server DSMOTION, kemungkinan server verifikasi hanya menerima link dari sesi Web Auth saat /api/send kembali normal setelah reset pukul {emailResetSchedule.recommendedRetryWib}.
+              </p>
             )}
-            <span className="break-words">{step2Status.message}</span>
+
+            {step2Status.code === 'VERIF_INVALID_LINK' && (
+              <p className="text-xs font-medium text-red-950 bg-white/80 rounded-md border border-black/20 px-2.5 py-2 leading-relaxed">
+                Tips: Pastikan Anda meminta link baru, menyalin URL dari Gmail tanpa membuka link tersebut ke aplikasi Alight Motion, serta menggunakan Gmail Tujuan Aktivasi yang sama dengan email penerima.
+              </p>
+            )}
           </div>
         )}
       </form>

@@ -38,19 +38,72 @@ export function isValidGmailAddress(value) {
   return /^[a-z0-9][a-z0-9._+-]{0,63}@gmail\.com$/.test(clean);
 }
 
-export function isValidAlightMotionMagicLink(value) {
-  const clean = String(value || '').trim();
-  if (!clean || clean.length > 4096) return false;
-  try {
-    const parsed = new URL(clean);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return ALLOWED_MAGIC_LINK_DOMAINS.some(
-      (domain) => host === domain || host.endsWith(`.${domain}`)
-    );
-  } catch {
-    return false;
+export function sanitizeMagicLinkInput(value) {
+  return String(value || '').replace(/[\s\r\n]+/g, '').trim();
+}
+
+export function validateMagicLinkDetails(value) {
+  const clean = sanitizeMagicLinkInput(value);
+  if (!clean) {
+    return { valid: false, clean: '', reason: 'EMPTY', message: '' };
   }
+  if (clean.length > 4096) {
+    return {
+      valid: false,
+      clean,
+      reason: 'TOO_LONG',
+      message: 'URL Magic Link terlalu panjang (maksimal 4096 karakter).'
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return {
+      valid: false,
+      clean,
+      reason: 'MALFORMED_URL',
+      message: 'Format URL tidak valid. Salin tautan lengkap dari email Alight Motion.'
+    };
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return {
+      valid: false,
+      clean,
+      reason: 'INVALID_PROTOCOL',
+      message: 'Link harus diawali https:// dan menggunakan alamat aman.'
+    };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowedDomain = ALLOWED_MAGIC_LINK_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`)
+  );
+  if (!allowedDomain) {
+    return {
+      valid: false,
+      clean,
+      reason: 'INVALID_DOMAIN',
+      message: 'Domain link harus berasal dari autentikasi Alight Motion (firebaseapp.com / alightcreative.com).'
+    };
+  }
+  const oobCode = (parsed.searchParams.get('oobCode') || '').trim();
+  const wrappedLink = (parsed.searchParams.get('link') || '').trim();
+  const hasAuthToken =
+    Boolean(oobCode || wrappedLink) ||
+    /(?:^|[?&])(oobCode|link)=[^&]+/i.test(clean);
+  if (!hasAuthToken) {
+    return {
+      valid: false,
+      clean,
+      reason: 'MISSING_TOKEN',
+      message: 'Link belum lengkap: pastikan URL mengandung token autentikasi (oobCode= atau link=), bukan link beranda kosong.'
+    };
+  }
+  return { valid: true, clean, reason: null, message: '' };
+}
+
+export function isValidAlightMotionMagicLink(value) {
+  return validateMagicLinkDetails(value).valid;
 }
 
 export function loadStoredAmActivation(currentServerNowMs = Date.now(), activeResetAtIso = null) {
@@ -190,12 +243,11 @@ export function getAmEmailResetSchedule(nowMs = Date.now()) {
 
 export function isAmEmailQuotaError(err) {
   if (!err) return false;
-  if (err.data?.code === 'AM_EMAIL_QUOTA_EXCEEDED') return true;
+  const code = String(err.data?.code || '').trim();
+  if (code === 'AM_EMAIL_QUOTA_EXCEEDED') return true;
+  if (code) return false;
   const text = `${err.message || ''} ${err.data?.message || ''}`.toLowerCase();
-  if (/quota[_\s-]*exceeded|batas\s+kuota\s+harian|mencapai\s+batas\s+harian|reset\s+pukul\s+15\.00/.test(text)) {
-    return true;
-  }
-  return false;
+  return /quota[_\s-]*exceeded|batas\s+kuota\s+harian|mencapai\s+batas\s+harian|reset\s+pukul\s+15\.00/.test(text);
 }
 
 function buildAmEndpointUrl(query = '') {
@@ -265,7 +317,7 @@ export async function verifyAmMagicLink({ gmail, link, deviceId }) {
     body: JSON.stringify({
       action: 'verif',
       gmail: normalizeGmailInput(gmail),
-      link: String(link || '').trim(),
+      link: sanitizeMagicLinkInput(link),
       deviceId
     })
   });

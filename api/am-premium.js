@@ -183,16 +183,23 @@ function normalizeGmail(rawGmail) {
 }
 
 function normalizeMagicLink(rawLink) {
-  const clean = String(rawLink || '').trim();
+  const clean = String(rawLink || '').replace(/[\s\r\n]+/g, '').trim();
   if (!clean || clean.length > 4096) return '';
   try {
     const parsed = new URL(clean);
-    if (parsed.protocol !== 'https:') return '';
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
     const host = parsed.hostname.toLowerCase();
     const allowed = ALLOWED_MAGIC_LINK_HOSTS.some(
       (domain) => host === domain || host.endsWith(`.${domain}`)
     );
-    return allowed ? parsed.toString() : '';
+    if (!allowed) return '';
+
+    const oobCode = (parsed.searchParams.get('oobCode') || '').trim();
+    const wrappedLink = (parsed.searchParams.get('link') || '').trim();
+    const hasAuthToken =
+      Boolean(oobCode || wrappedLink) ||
+      /(?:^|[?&])(oobCode|link)=[^&]+/i.test(clean);
+    return hasAuthToken ? clean : '';
   } catch {
     return '';
   }
@@ -391,20 +398,32 @@ function sanitizeSecretText(text, secretCtx) {
   return redactSecret(text, secretCtx);
 }
 
+function extractUpstreamMessage(upstream, secretCtx) {
+  if (!upstream) return '';
+  if (upstream.isJson) {
+    const rawMessage = upstream.data?.message || upstream.data?.error || upstream.data?.detail || '';
+    return sanitizeSecretText(rawMessage, secretCtx);
+  }
+  const cleanText = String(upstream.rawText || '').replace(/\s+/g, ' ').trim();
+  if (!cleanText || /<html|<!doctype/i.test(cleanText)) return '';
+  return sanitizeSecretText(cleanText.slice(0, 220), secretCtx);
+}
+
 function buildDsmErrorMessage(upstream, apiKey) {
   if (!upstream?.isJson) {
     return `[DSM ${upstream?.status || 502}] Server DSMOTION mengembalikan respons non-JSON (kemungkinan maintenance atau terblokir jaringan/VPN).`;
   }
-  const rawMessage = upstream.data?.message || upstream.data?.error || '';
-  const cleanUpstreamMsg = sanitizeSecretText(rawMessage, apiKey);
+  const cleanUpstreamMsg = extractUpstreamMessage(upstream, apiKey);
   if (cleanUpstreamMsg) {
     return `[DSM ${upstream.status}] ${cleanUpstreamMsg}`;
   }
   return `[DSM ${upstream.status}] ${mapUpstreamErrorMessage(upstream.status)}`;
 }
 
-function isAmEmailQuotaExceeded(upstream, apiKey = '') {
+// Strict email-send quota detector; never apply this to POST /api/verif responses.
+function isSendEmailQuotaExceeded(upstream, secretCtx = '') {
   const status = Number(upstream?.status || 0);
+  if (status === 503 || status === 502) return true;
   const rawPieces = [
     upstream?.data?.code,
     upstream?.data?.error,
@@ -414,8 +433,7 @@ function isAmEmailQuotaExceeded(upstream, apiKey = '') {
   ]
     .filter(Boolean)
     .join(' ');
-  const sanitized = sanitizeSecretText(rawPieces, apiKey);
-  if (status === 503 || status === 502) return true;
+  const sanitized = sanitizeSecretText(rawPieces, secretCtx);
   return /quota[_\s-]*exceeded|batas\s+kuota\s+harian|kuota\s+harian\s+penuh/i.test(sanitized);
 }
 
@@ -427,6 +445,64 @@ function buildAmEmailQuotaExceededBody(maybeLimit = null) {
     recommendedRetryWib: '15.05 WIB',
     message: 'Server pengiriman email login dari Alight Motion sedang mencapai batas harian. Silakan coba lagi setelah reset pukul 15.00 WIB.',
     ...(maybeLimit ? { limit: maybeLimit } : {})
+  };
+}
+
+function buildVerifFailureResponse(upstream, secretCtx, updatedLimit = null) {
+  const rawStatus = Number(upstream?.status || 0);
+  const upstreamMessage = extractUpstreamMessage(upstream, secretCtx);
+
+  let statusCode = rawStatus >= 400 ? rawStatus : 502;
+  let code = 'VERIF_UPSTREAM_UNAVAILABLE';
+  let message = '';
+
+  if (rawStatus === 400 || rawStatus === 422) {
+    statusCode = rawStatus;
+    code = 'VERIF_INVALID_LINK';
+    message = `[DSM ${rawStatus}] ${
+      upstreamMessage ||
+      'Magic Link tidak valid, sudah kadaluarsa, atau sudah pernah diklik sebelumnya. Minta link baru dan jangan klik link sebelum ditempel di sini.'
+    }`;
+  } else if (rawStatus === 402) {
+    statusCode = 402;
+    code = 'GLOBAL_LIMIT_EXHAUSTED';
+    message = 'Kuota limit harian API sudah habis (0 tersisa). Tunggu hingga timer reset selesai.';
+  } else if (rawStatus === 429) {
+    statusCode = 429;
+    code = 'RATE_LIMITED';
+    message = 'Terlalu banyak percobaan dalam waktu singkat. Tunggu beberapa detik lalu coba lagi.';
+  } else if (rawStatus === 401 || rawStatus === 403) {
+    statusCode = rawStatus;
+    code = 'VERIF_UNAUTHORIZED';
+    message = `[DSM ${rawStatus}] ${upstreamMessage || mapUpstreamErrorMessage(rawStatus)}`;
+  } else if (rawStatus >= 500 || !upstream?.ok || !upstream?.isJson) {
+    statusCode = rawStatus >= 400 ? rawStatus : 502;
+    code = 'VERIF_UPSTREAM_UNAVAILABLE';
+    message = `[DSM ${rawStatus || 502}] ${
+      upstreamMessage ||
+      'Server verifikasi DSMOTION sedang maintenance atau gagal memproses link ini. Catatan: jika link diambil dari aplikasi AM Android dan terus ditolak, server DSMOTION kemungkinan hanya menerima link dari sesi Web Auth saat /api/send sedang normal.'
+    }`;
+  } else {
+    statusCode = 400;
+    code = 'VERIF_INVALID_LINK';
+    message = `[DSM ${rawStatus || 200}] ${
+      upstreamMessage ||
+      'Magic Link tidak valid atau gagal mengaktifkan status VIP Pro. Pastikan link belum pernah dibuka sebelumnya.'
+    }`;
+  }
+
+  return {
+    statusCode,
+    body: {
+      success: false,
+      code,
+      upstreamStatus: rawStatus || 502,
+      ...(upstreamMessage ? { upstreamMessage } : {}),
+      authenticated: Boolean(upstream?.data?.authenticated),
+      premiumActive: Boolean(upstream?.data?.premiumActive),
+      message,
+      ...(updatedLimit ? { limit: updatedLimit } : {})
+    }
   };
 }
 
@@ -728,7 +804,7 @@ export default async function handler(req, res) {
       }
 
       if (!upstream.ok || !upstream.isJson || upstream.data?.success === false) {
-        if (isAmEmailQuotaExceeded(upstream, redactSecrets)) {
+        if (isSendEmailQuotaExceeded(upstream, redactSecrets)) {
           sendCooldownMap.delete(identity.compositeKey);
           return res.status(503).json(buildAmEmailQuotaExceededBody(maybeLimit));
         }
@@ -766,10 +842,18 @@ export default async function handler(req, res) {
   if (action === 'verif') {
     const cleanGmail = normalizeGmail(parsedBody?.gmail);
     const cleanLink = normalizeMagicLink(parsedBody?.link);
-    if (!cleanGmail || !cleanLink) {
+    if (!cleanGmail) {
       return res.status(400).json({
         success: false,
-        message: mapUpstreamErrorMessage(400)
+        code: 'VERIF_INVALID_GMAIL',
+        message: 'Alamat Gmail tujuan wajib diisi dengan format @gmail.com yang aktif.'
+      });
+    }
+    if (!cleanLink) {
+      return res.status(400).json({
+        success: false,
+        code: 'VERIF_INVALID_LINK',
+        message: 'Magic Link tidak valid. Pastikan link diawali https:// dari domain Alight Motion / Firebase dan mengandung token (oobCode= atau link=).'
       });
     }
 
@@ -778,6 +862,7 @@ export default async function handler(req, res) {
     if (lockState.deviceLocked) {
       return res.status(429).json({
         success: false,
+        code: 'DEVICE_DAILY_LOCKED',
         deviceLocked: true,
         deviceUnlockAt: lockState.deviceUnlockAt,
         message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Tunggu hingga waktu reset.'
@@ -800,17 +885,8 @@ export default async function handler(req, res) {
       }
 
       if (!upstream.ok || !upstream.isJson || upstream.data?.success !== true || upstream.data?.premiumActive !== true) {
-        if (isAmEmailQuotaExceeded(upstream, redactSecrets)) {
-          return res.status(503).json(buildAmEmailQuotaExceededBody(updatedLimit));
-        }
-        const statusCode = upstream.status >= 400 ? upstream.status : 502;
-        return res.status(statusCode).json({
-          success: false,
-          authenticated: Boolean(upstream.data?.authenticated),
-          premiumActive: Boolean(upstream.data?.premiumActive),
-          message: buildDsmErrorMessage(upstream, redactSecrets),
-          ...(updatedLimit ? { limit: updatedLimit } : {})
-        });
+        const mappedFailure = buildVerifFailureResponse(upstream, redactSecrets, updatedLimit);
+        return res.status(mappedFailure.statusCode).json(mappedFailure.body);
       }
 
       const activeLimit = updatedLimit || globalLimitCache.data?.limit || null;
@@ -837,6 +913,7 @@ export default async function handler(req, res) {
       const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
+        code: 'VERIF_UPSTREAM_UNAVAILABLE',
         message: `[DSM NET] Gagal memverifikasi Magic Link ke server DSMOTION (${netCause}).`
       });
     }
