@@ -101,11 +101,25 @@ const OUTRO_STYLE_OPTIONS = [
 
 const SOUND_ENGINE_OPTIONS = [
   {
+    id: 'auto-hybrid',
+    label: 'Auto-Hybrid (Cloud Multi-Key -> Lokal Anti-[MUSIC]) - Default',
+    desc: 'Lapis 1 Cache SHA-256 (0ms) -> Lapis 2 Groq Whisper Large V3 Turbo / Gemini -> Lapis 3 Lokal Anti-[MUSIC].',
+    engineMode: 'auto-hybrid',
+    modelQuality: 'accurate'
+  },
+  {
     id: 'local-accurate',
-    label: 'Akurasi Musik Tinggi (Whisper Base ~75MB - Direkomendasikan)',
-    desc: 'Encoder fp32 presisi tinggi untuk menangkap vokal lagu di tengah instrumen keras. Gratis & tersimpan di cache browser.',
+    label: 'Lokal Whisper Base (~75MB • Seimbang)',
+    desc: 'Encoder fp32 + Mid-Side Center-Vocal + window 10 detik independen tanpa batas API key.',
     engineMode: 'unlimited-local',
     modelQuality: 'accurate'
+  },
+  {
+    id: 'local-small',
+    label: 'Whisper Small (~150MB • Paling Kuat Lokal)',
+    desc: 'Akurasi vokal tertinggi secara offline untuk lagu berinstrumen padat (di-cache 1x di browser).',
+    engineMode: 'unlimited-local',
+    modelQuality: 'small'
   },
   {
     id: 'local-fast',
@@ -113,15 +127,41 @@ const SOUND_ENGINE_OPTIONS = [
     desc: 'Unduh 1x lalu tersimpan permanen di browser. Cocok untuk perangkat RAM terbatas.',
     engineMode: 'unlimited-local',
     modelQuality: 'fast'
-  },
-  {
-    id: 'auto-hybrid',
-    label: 'Auto Hybrid (Cloud -> Lokal Unlimited)',
-    desc: 'Coba server cepat dulu; jika tanpa key/limit langsung otomatis beralih ke Whisper Base lokal.',
-    engineMode: 'auto-hybrid',
-    modelQuality: 'accurate'
   }
 ];
+
+function sliceLrclibLinesAtOffset(candidate, sliceOffsetSec, winSec) {
+  if (!candidate || !Array.isArray(candidate.lines) || candidate.lines.length === 0) return [];
+  const offset = Math.max(0, Number(sliceOffsetSec) || 0);
+  const clipped = candidate.lines
+    .filter((l) => l.end > offset && l.start < offset + winSec)
+    .map((l) => ({
+      start: Number(Math.max(0, l.start - offset).toFixed(3)),
+      end: Number(Math.min(winSec, Math.max(0.6, l.end - offset)).toFixed(3)),
+      text: l.text,
+      source: 'auto-transcribed'
+    }))
+    .filter((l) => l.end > l.start && l.text);
+
+  if (clipped.length > 0) return clipped;
+  const fallback = candidate.lines
+    .filter((l) => l.start >= offset)
+    .slice(0, 10)
+    .map((l, idx) => ({
+      start: Number(Math.min(Math.max(0, winSec - 1), idx * 2.2).toFixed(2)),
+      end: Number(Math.min(winSec, (idx + 1) * 2.2).toFixed(2)),
+      text: l.text,
+      source: 'auto-transcribed'
+    }));
+  if (fallback.length > 0) return fallback;
+
+  return candidate.lines.slice(0, 10).map((l, idx) => ({
+    start: Number((idx * 2.2).toFixed(2)),
+    end: Number(Math.min(winSec, (idx + 1) * 2.2).toFixed(2)),
+    text: l.text,
+    source: 'auto-transcribed'
+  }));
+}
 
 export function LyricMotionView({ onBack, onShowToast }) {
   // Strictly isolated state across all 3 modes (ZERO shared dummy lyrics leaking into Sound-Only!)
@@ -133,14 +173,16 @@ export function LyricMotionView({ onBack, onShowToast }) {
   // Mode 1 isolated state
   const [manualLyricsText, setManualLyricsText] = useState(SAMPLE_LYRICS_PRESET);
 
-  // Mode 2 isolated state (Sound Saja - Unlimited Local Whisper / Hybrid)
+  // Mode 2 isolated state (Sound Saja - Auto-Hybrid SHA-256 Cache -> Cloud Multi-Key -> Local Anti-[MUSIC])
   const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
   const [autoMaxClipSec, setAutoMaxClipSec] = useState(28);
-  const [soundEngineChoice, setSoundEngineChoice] = useState('local-accurate');
+  const [soundEngineChoice, setSoundEngineChoice] = useState('auto-hybrid');
   const [lrclibQueryTitle, setLrclibQueryTitle] = useState('');
   const [lrclibSearching, setLrclibSearching] = useState(false);
   const [lrclibCandidates, setLrclibCandidates] = useState([]);
   const [lrclibCandidateReason, setLrclibCandidateReason] = useState('');
+  const [activeLrclibCandidate, setActiveLrclibCandidate] = useState(null);
+  const [lrclibSectionOffsetSec, setLrclibSectionOffsetSec] = useState(0);
   const [showTechDiagnostics, setShowTechDiagnostics] = useState(false);
   const [detectedLyricsLines, setDetectedLyricsLines] = useState([]);
   const [detectedLrcText, setDetectedLrcText] = useState('');
@@ -344,6 +386,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
     const meta = extractAudioMetadata(overrideRawBytes || audioRawBytes, targetFileName || audioFileName);
 
     setIsPlaying(false);
+    setActiveLrclibCandidate(null);
+    setLrclibSectionOffsetSec(0);
     setTranscribeStatus('loading');
     setTranscribeProgress(4);
     setTranscribeStageText('Memisahkan frekuensi vokal & menghitung BPM...');
@@ -428,36 +472,17 @@ export function LyricMotionView({ onBack, onShowToast }) {
     }
   }, [audioBuffer, notify, soundOnlyWindowSec, soundEngineChoice, audioRawBytes, audioFileName, lrclibQueryTitle]);
 
-  const applyLrclibCandidate = useCallback((candidate) => {
-    if (!candidate || !Array.isArray(candidate.lines) || candidate.lines.length === 0) return;
-    const offset = audioBuffer ? Math.max(0, Number(startOffsetSec) || 0) : 0;
+  const updateLrclibSliceOffset = useCallback((newOffsetSec, candidateOverride = null) => {
+    const candidate = candidateOverride || activeLrclibCandidate;
+    if (!candidate) return;
     const winSec = audioBuffer ? soundOnlyWindowSec : (candidate.durationSec || 180);
+    const maxOffset = candidate.durationSec > winSec
+      ? Math.max(0, Math.floor(candidate.durationSec - winSec))
+      : 0;
+    const safeOffset = Math.max(0, Math.min(maxOffset, Number(newOffsetSec) || 0));
+    const clipped = sliceLrclibLinesAtOffset(candidate, safeOffset, winSec);
 
-    let clipped = candidate.lines
-      .filter((l) => l.end > offset && l.start < offset + winSec)
-      .map((l) => ({
-        start: Number(Math.max(0, l.start - offset).toFixed(3)),
-        end: Number(Math.min(winSec, Math.max(0.65, l.end - offset)).toFixed(3)),
-        text: l.text,
-        source: 'auto-transcribed'
-      }))
-      .filter((l) => l.end > l.start && l.text);
-
-    if (clipped.length === 0) {
-      clipped = candidate.lines
-        .filter((l) => l.start < winSec)
-        .map((l) => ({ ...l, end: Math.min(winSec, l.end), source: 'auto-transcribed' }));
-    }
-
-    if (clipped.length === 0) {
-      clipped = candidate.lines.slice(0, 12).map((l, idx) => ({
-        start: Number((idx * 2.5).toFixed(2)),
-        end: Number(((idx + 1) * 2.5).toFixed(2)),
-        text: l.text,
-        source: 'auto-transcribed'
-      }));
-    }
-
+    setLrclibSectionOffsetSec(safeOffset);
     setDetectedLyricsLines(clipped);
     setDetectedLrcText(formatTranscribedLinesToLrc(clipped));
     setTranscribeStatus('success');
@@ -473,19 +498,27 @@ export function LyricMotionView({ onBack, onShowToast }) {
       providerErrors: [],
       diagnostics: {
         modelId: 'lrclib-api',
-        passUsed: 'synced-lrc-lookup',
+        passUsed: safeOffset > 0 ? `synced-lrc-offset-${Math.round(safeOffset)}s` : 'synced-lrc-lookup',
         rawPeak: 1,
         rawRms: 0.25,
         rawTextSample: clipped.slice(0, 2).map((l) => l.text).join(' / '),
-        chunkCount: clipped.length
+        chunkCount: clipped.length,
+        cloudStatus: `LRCLIB Resmi (Mulai ${formatSecToMMSS(safeOffset)})`
       }
     });
+  }, [activeLrclibCandidate, audioBuffer, soundOnlyWindowSec, autoLanguageHint, lrclibQueryTitle]);
+
+  const applyLrclibCandidate = useCallback((candidate) => {
+    if (!candidate || !Array.isArray(candidate.lines) || candidate.lines.length === 0) return;
+    const initialOffset = audioBuffer ? Math.max(0, Number(startOffsetSec) || 0) : 0;
+    setActiveLrclibCandidate(candidate);
+    updateLrclibSliceOffset(initialOffset, candidate);
     setLrclibCandidates([]);
     setLrclibCandidateReason('');
     currentTimeRef.current = 0;
     setCurrentTime(0);
-    notify(`Lirik resmi "${candidate.title}" diterapkan (${clipped.length} baris)!`, 'success');
-  }, [audioBuffer, startOffsetSec, soundOnlyWindowSec, autoLanguageHint, lrclibQueryTitle, notify]);
+    notify(`Lirik resmi "${candidate.title}" diterapkan!`, 'success');
+  }, [audioBuffer, startOffsetSec, updateLrclibSliceOffset, notify]);
 
   const handleManualLrclibLookup = async () => {
     const query = lrclibQueryTitle.trim();
@@ -1158,6 +1191,39 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (isPlaying) startLiveAudioFrom(next);
   };
 
+  const renderTechDiagnosticsPanel = (isError = false) => {
+    if (!transcribeMeta.diagnostics) return null;
+    const d = transcribeMeta.diagnostics;
+    return (
+      <div className={`pt-1 border-t ${isError ? 'border-red-200' : 'border-slate-200'}`}>
+        <button
+          type="button"
+          onClick={() => setShowTechDiagnostics((v) => !v)}
+          className={`min-h-[36px] inline-flex items-center gap-1 text-[11px] font-black underline ${
+            isError ? 'text-red-900' : 'text-slate-700 hover:text-black'
+          }`}
+        >
+          {showTechDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          <span>Info Teknis Deteksi</span>
+        </button>
+        {showTechDiagnostics && (
+          <div
+            className={`mt-1.5 p-2 rounded-lg font-mono text-[11px] text-slate-800 space-y-0.5 break-words border ${
+              isError ? 'bg-white border-red-300' : 'bg-slate-50 border-slate-300'
+            }`}
+          >
+            <div>Model: {d.modelId} | Pass: {d.passUsed}</div>
+            {d.cloudStatus && <div>Jalur: {d.cloudStatus}</div>}
+            <div>
+              Level Audio (Peak/RMS): {Number(d.rawPeak || 0).toFixed(3)} / {Number(d.rawRms || 0).toFixed(4)} | Jumlah Baris: {transcribeMeta.lineCount || 0}
+            </div>
+            <div>Cuplikan Raw Output: {d.rawTextSample || '(kosong)'}</div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-36 space-y-5">
       {/* Header bar */}
@@ -1310,10 +1376,37 @@ export function LyricMotionView({ onBack, onShowToast }) {
             {inputMode === 'sound-only' ? (
               <div className="space-y-3.5 p-3.5 bg-slate-50 border-2 border-black rounded-xl">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-400 text-black border border-black rounded-md text-[11px] font-black uppercase">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    AI LOKAL UNLIMITED • TANPA API KEY • 99+ BAHASA
-                  </span>
+                  {(() => {
+                    const prov = transcribeMeta.provider;
+                    let badgeText = soundEngineChoice === 'auto-hybrid'
+                      ? 'AUTO-HYBRID (CACHE -> CLOUD MULTI-KEY -> LOKAL)'
+                      : 'AI LOKAL UNLIMITED • TANPA API KEY';
+                    let badgeClass = 'bg-emerald-400 text-black';
+                    if (transcribeStatus === 'success') {
+                      if (prov === 'groq-whisper') {
+                        badgeText = 'CLOUD TURBO AKTIF (GROQ)';
+                        badgeClass = 'bg-amber-300 text-black';
+                      } else if (prov === 'gemini-audio') {
+                        badgeText = 'CLOUD AI AKTIF (GEMINI)';
+                        badgeClass = 'bg-sky-300 text-black';
+                      } else if (prov === 'cache-local' || transcribeMeta.diagnostics?.cloudStatus?.includes('Cache')) {
+                        badgeText = 'CACHE INSTAN (0ms • 0 KUOTA)';
+                        badgeClass = 'bg-emerald-300 text-black';
+                      } else if (prov === 'lrclib-synced') {
+                        badgeText = 'LRCLIB RESMI TERSINKRON';
+                        badgeClass = 'bg-sky-200 text-black';
+                      } else if (prov) {
+                        badgeText = `AI LOKAL UNLIMITED (${prov})`;
+                        badgeClass = 'bg-emerald-400 text-black';
+                      }
+                    }
+                    return (
+                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 border border-black rounded-md text-[11px] font-black uppercase ${badgeClass}`}>
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>{badgeText}</span>
+                      </span>
+                    );
+                  })()}
                   <span className="text-[11px] font-bold text-slate-800">
                     {audioFileName ? `${audioFileName} (${formatSecToMMSS(soundOnlyWindowSec)})` : 'Belum ada file sound'}
                   </span>
@@ -1564,35 +1657,64 @@ export function LyricMotionView({ onBack, onShowToast }) {
                           Tulis Lirik Manual di Mode 1
                         </button>
                       </div>
-                      {transcribeMeta.diagnostics && (
-                        <div className="pt-1 border-t border-red-200">
-                          <button
-                            type="button"
-                            onClick={() => setShowTechDiagnostics((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11px] font-black text-red-900 underline"
-                          >
-                            {showTechDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                            <span>Info Teknis Deteksi</span>
-                          </button>
-                          {showTechDiagnostics && (
-                            <div className="mt-1.5 p-2 bg-white border border-red-300 rounded-lg font-mono text-[11px] text-slate-800 space-y-0.5 break-words">
-                              <div>Model: {transcribeMeta.diagnostics.modelId} | Pass: {transcribeMeta.diagnostics.passUsed}</div>
-                              <div>
-                                Level Audio (Peak/RMS): {Number(transcribeMeta.diagnostics.rawPeak || 0).toFixed(3)} / {Number(transcribeMeta.diagnostics.rawRms || 0).toFixed(4)} | Jumlah Baris: {transcribeMeta.lineCount || 0}
-                              </div>
-                              <div>Cuplikan Raw Output: {transcribeMeta.diagnostics.rawTextSample || '(kosong)'}</div>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                      {renderTechDiagnosticsPanel(true)}
                     </div>
                   )}
 
                   {transcribeStatus === 'success' && (
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       {activeSoundOnlyLineText && (
                         <div className="px-2.5 py-1.5 bg-[#050507] text-[#ff7a18] rounded-lg font-mono text-xs font-bold truncate">
                           Vokal Aktif: {activeSoundOnlyLineText}
+                        </div>
+                      )}
+
+                      {activeLrclibCandidate && activeLrclibCandidate.durationSec > soundOnlyWindowSec + 4 && (
+                        <div className="p-2.5 bg-sky-50 border-2 border-black rounded-xl space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-black uppercase text-slate-900">
+                              Cocokkan Bagian Lirik (Intro / Verse / Reff / Bridge)
+                            </span>
+                            <span className="font-mono text-[11px] font-bold text-slate-700">
+                              Mulai {formatSecToMMSS(lrclibSectionOffsetSec)} / {formatSecToMMSS(activeLrclibCandidate.durationSec)}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {[
+                              { label: 'Intro', pct: 0 },
+                              { label: 'Verse 1', pct: 0.16 },
+                              { label: 'Reff', pct: 0.36 },
+                              { label: 'Verse 2', pct: 0.56 },
+                              { label: 'Bridge', pct: 0.74 }
+                            ].map((secPreset) => {
+                              const targetSec = Math.round(
+                                Math.max(0, activeLrclibCandidate.durationSec - soundOnlyWindowSec) * secPreset.pct
+                              );
+                              const isNear = Math.abs(lrclibSectionOffsetSec - targetSec) <= 3;
+                              return (
+                                <button
+                                  key={secPreset.label}
+                                  type="button"
+                                  onClick={() => updateLrclibSliceOffset(targetSec)}
+                                  className={`min-h-[38px] px-2.5 py-1 rounded-lg border-2 border-black text-[11px] font-black transition-all ${
+                                    isNear ? 'bg-[#050507] text-emerald-400' : 'bg-white hover:bg-slate-100 text-slate-900'
+                                  }`}
+                                >
+                                  {secPreset.label} ({formatSecToMMSS(targetSec)})
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={Math.max(1, Math.floor(activeLrclibCandidate.durationSec - soundOnlyWindowSec))}
+                            step={1}
+                            value={lrclibSectionOffsetSec}
+                            onChange={(e) => updateLrclibSliceOffset(Number(e.target.value))}
+                            aria-label="Geser Offset Bagian Lirik LRCLIB"
+                            className="w-full accent-black cursor-pointer"
+                          />
                         </div>
                       )}
 
@@ -1633,27 +1755,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                         </button>
                       </div>
 
-                      {transcribeMeta.diagnostics && (
-                        <div className="pt-1 border-t border-slate-200">
-                          <button
-                            type="button"
-                            onClick={() => setShowTechDiagnostics((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11px] font-black text-slate-700 hover:text-black underline"
-                          >
-                            {showTechDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                            <span>Info Teknis Deteksi</span>
-                          </button>
-                          {showTechDiagnostics && (
-                            <div className="mt-1.5 p-2 bg-slate-50 border border-slate-300 rounded-lg font-mono text-[11px] text-slate-800 space-y-0.5 break-words">
-                              <div>Model: {transcribeMeta.diagnostics.modelId} | Pass: {transcribeMeta.diagnostics.passUsed}</div>
-                              <div>
-                                Level Audio (Peak/RMS): {Number(transcribeMeta.diagnostics.rawPeak || 0).toFixed(3)} / {Number(transcribeMeta.diagnostics.rawRms || 0).toFixed(4)} | Jumlah Baris: {transcribeMeta.lineCount || 0}
-                              </div>
-                              <div>Cuplikan Raw Output: {transcribeMeta.diagnostics.rawTextSample || '(kosong)'}</div>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                      {renderTechDiagnosticsPanel(false)}
                     </div>
                   )}
                 </div>

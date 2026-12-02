@@ -1,4 +1,4 @@
-import { postProcessWhisperResult } from './whisperPostProcessor.js';
+import { postProcessWhisperResult, deduplicateOverlappingLines } from './whisperPostProcessor.js';
 
 const CDN_SOURCES = [
   'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.1',
@@ -105,6 +105,7 @@ const LANG_NAME_MAP = {
 async function runSmartWhisperInference({
   transcriber,
   rawAudio,
+  centerVocalAudio,
   boostedAudio,
   durationSec,
   energyEnvelope,
@@ -112,58 +113,97 @@ async function runSmartWhisperInference({
 }) {
   const mappedLang = LANG_NAME_MAP[languageHint];
   const baseOpts = {
-    chunk_length_s: 30,
-    stride_length_s: 5,
+    chunk_length_s: 15,
+    stride_length_s: 3,
     return_timestamps: true,
+    condition_on_prev_tokens: false,
     task: 'transcribe'
   };
   if (mappedLang) {
     baseOpts.language = mappedLang;
   }
 
-  // Pass 1: Clean 16kHz audio matching Whisper pretraining Mel distribution
+  // Pass 1: 15s chunked raw audio with condition_on_prev_tokens: false so [MUSIC] never bleeds forward
   const out1 = await transcriber(rawAudio, baseOpts);
   let lines = postProcessWhisperResult(out1, durationSec, energyEnvelope);
-  let passUsed = 1;
-  let lastRawOutput = out1;
+  let passUsed = 'pass1-raw-15s';
+  let lastRawText = String(out1?.text || '');
+  let lastChunkCount = Array.isArray(out1?.chunks) ? out1.chunks.length : 0;
 
-  // Pass 2a: Vocal-boosted audio (130Hz HPF) if Pass 1 returned 0 clean lines
-  if (lines.length === 0 && boostedAudio && boostedAudio.length > 0) {
-    passUsed = 2;
-    const pass2Opts = {
-      chunk_length_s: 30,
-      stride_length_s: 5,
-      return_timestamps: true,
-      task: 'transcribe'
-    };
-    if (mappedLang) pass2Opts.language = mappedLang;
+  // Pass 2: Independent 10-second windows (1.5s overlap) on Center-Vocal Mid-Side isolated audio
+  const fallbackSignal = (centerVocalAudio && centerVocalAudio.length > 0)
+    ? centerVocalAudio
+    : (boostedAudio && boostedAudio.length > 0 ? boostedAudio : rawAudio);
 
-    const out2a = await transcriber(boostedAudio, pass2Opts);
-    lastRawOutput = out2a;
-    lines = postProcessWhisperResult(out2a, durationSec, energyEnvelope);
+  if (lines.length === 0 && fallbackSignal && fallbackSignal.length > 0) {
+    passUsed = 'pass2-center-10s-windows';
+    const sampleRate = 16000;
+    const winSamples = 10 * sampleRate;
+    const stepSamples = Math.round(8.5 * sampleRate); // 1.5s overlap
+    const collected = [];
+    const rawSnippets = [];
 
-    // Pass 2b: Timestamp-free decoding fallback aligned to energy envelope if timestamps suppressed singing
-    if (lines.length === 0) {
-      passUsed = 3;
-      const pass2bOpts = {
-        chunk_length_s: 30,
-        stride_length_s: 5,
-        return_timestamps: false,
+    for (let startIdx = 0; startIdx < fallbackSignal.length; startIdx += stepSamples) {
+      const endIdx = Math.min(fallbackSignal.length, startIdx + winSamples);
+      if (endIdx - startIdx < Math.round(sampleRate * 0.6)) break;
+
+      const slice = fallbackSignal.subarray(startIdx, endIdx);
+      const offsetSec = startIdx / sampleRate;
+      const sliceDurSec = slice.length / sampleRate;
+      const envStartBin = Math.floor(offsetSec * 10);
+      const envEndBin = Math.ceil((offsetSec + sliceDurSec) * 10);
+      const sliceEnv = Array.isArray(energyEnvelope) ? energyEnvelope.slice(envStartBin, envEndBin) : null;
+
+      const winOpts = {
+        chunk_length_s: 10,
+        return_timestamps: true,
+        condition_on_prev_tokens: false,
         task: 'transcribe'
       };
-      if (mappedLang) pass2bOpts.language = mappedLang;
+      if (mappedLang) winOpts.language = mappedLang;
 
-      const out2b = await transcriber(boostedAudio, pass2bOpts);
-      lastRawOutput = out2b;
-      lines = postProcessWhisperResult(out2b, durationSec, energyEnvelope);
+      let outWin = await transcriber(slice, winOpts);
+      let winLines = postProcessWhisperResult(outWin, sliceDurSec, sliceEnv);
+
+      if (winLines.length === 0) {
+        const winFreeOpts = {
+          chunk_length_s: 10,
+          return_timestamps: false,
+          condition_on_prev_tokens: false,
+          task: 'transcribe'
+        };
+        if (mappedLang) winFreeOpts.language = mappedLang;
+        outWin = await transcriber(slice, winFreeOpts);
+        winLines = postProcessWhisperResult(outWin, sliceDurSec, sliceEnv);
+        if (winLines.length > 0) passUsed = 'pass3-center-10s-notimestamp';
+      }
+
+      if (outWin?.text) rawSnippets.push(String(outWin.text).trim());
+      lastChunkCount += Array.isArray(outWin?.chunks) ? outWin.chunks.length : 0;
+
+      for (const wl of winLines) {
+        collected.push({
+          start: offsetSec + wl.start,
+          end: offsetSec + wl.end,
+          text: wl.text,
+          source: 'auto-transcribed'
+        });
+      }
+
+      if (endIdx >= fallbackSignal.length) break;
+    }
+
+    lines = deduplicateOverlappingLines(collected, durationSec);
+    if (rawSnippets.length > 0) {
+      lastRawText = rawSnippets.join(' | ');
     }
   }
 
   return {
     lines,
     passUsed,
-    rawText: String(lastRawOutput?.text || ''),
-    rawChunkCount: Array.isArray(lastRawOutput?.chunks) ? lastRawOutput.chunks.length : 0
+    rawText: lastRawText,
+    rawChunkCount: lastChunkCount
   };
 }
 
@@ -171,6 +211,7 @@ self.onmessage = async (event) => {
   const {
     jobId,
     rawAudio,
+    centerVocalAudio,
     boostedAudio,
     rawPeak,
     rawRms,
@@ -191,6 +232,7 @@ self.onmessage = async (event) => {
     const inference = await runSmartWhisperInference({
       transcriber,
       rawAudio,
+      centerVocalAudio,
       boostedAudio,
       durationSec,
       energyEnvelope,

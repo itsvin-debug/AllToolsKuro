@@ -214,4 +214,89 @@ export function postProcessWhisperResult(rawOutput, durationSec = 30, energyEnve
   return lines;
 }
 
+function normalizeOverlapTokens(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Merges and deduplicates lyric lines collected across overlapping 10-second windows,
+ * preserving strictly ascending non-overlapping timestamps.
+ */
+export function deduplicateOverlappingLines(rawLines = [], durationSec = 30) {
+  const safeMaxDur = Math.max(1.0, Number(durationSec) || 30);
+  const sorted = (Array.isArray(rawLines) ? rawLines : [])
+    .filter((l) => l && cleanSungText(l.text))
+    .map((l) => {
+      const text = cleanSungText(l.text);
+      const start = clamp(Number(l.start) || 0, 0, Math.max(0, safeMaxDur - 0.5));
+      const end = clamp(Math.max(start + 0.5, Number(l.end) || (start + 1.5)), start + 0.5, safeMaxDur);
+      return {
+        start: Number(start.toFixed(3)),
+        end: Number(end.toFixed(3)),
+        text,
+        source: l.source || 'auto-transcribed'
+      };
+    })
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const merged = [];
+  for (const cand of sorted) {
+    const candTokens = normalizeOverlapTokens(cand.text);
+    const candKey = candTokens.join(' ');
+    if (!candKey) continue;
+
+    let duplicateOf = null;
+    for (let j = merged.length - 1; j >= 0 && j >= merged.length - 3; j -= 1) {
+      const prev = merged[j];
+      if (cand.start > prev.end + 1.1) break;
+
+      const prevTokens = normalizeOverlapTokens(prev.text);
+      const prevKey = prevTokens.join(' ');
+      if (candKey === prevKey || prevKey.includes(candKey) || candKey.includes(prevKey)) {
+        duplicateOf = prev;
+        break;
+      }
+
+      const prevSet = new Set(prevTokens);
+      let common = 0;
+      for (const tok of candTokens) {
+        if (prevSet.has(tok)) common += 1;
+      }
+      const overlapRatio = common / Math.max(1, Math.min(prevTokens.length, candTokens.length));
+      if (overlapRatio >= 0.7) {
+        duplicateOf = prev;
+        break;
+      }
+    }
+
+    if (duplicateOf) {
+      if (cand.text.length > duplicateOf.text.length) {
+        duplicateOf.text = cand.text;
+      }
+      duplicateOf.end = Number(Math.min(safeMaxDur, Math.max(duplicateOf.end, cand.end)).toFixed(3));
+      continue;
+    }
+
+    merged.push(cand);
+  }
+
+  // Enforce strict ascending non-overlapping timestamps
+  for (let i = 1; i < merged.length; i += 1) {
+    if (merged[i].start < merged[i - 1].end) {
+      if (merged[i].start > merged[i - 1].start + 0.5) {
+        merged[i - 1].end = Number((merged[i].start - 0.03).toFixed(3));
+      } else {
+        merged[i].start = Number(Math.min(safeMaxDur - 0.5, merged[i - 1].end + 0.03).toFixed(3));
+        merged[i].end = Number(Math.min(safeMaxDur, Math.max(merged[i].start + 0.5, merged[i].end)).toFixed(3));
+      }
+    }
+  }
+
+  return merged;
+}
+
 export const postProcessWhisperChunks = postProcessWhisperResult;

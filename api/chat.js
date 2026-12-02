@@ -1,4 +1,28 @@
+import crypto from 'node:crypto';
 import { TOOLS_CATALOG_DATA } from '../frontend/src/shared/config/toolsMetadata.js';
+
+const AUDIO_LYRIC_LRU_MAX = 100;
+const AUDIO_LYRIC_CACHE = new Map();
+
+export function getCachedAudioLyrics(cacheKey) {
+  if (!cacheKey || !AUDIO_LYRIC_CACHE.has(cacheKey)) return null;
+  const val = AUDIO_LYRIC_CACHE.get(cacheKey);
+  // Refresh LRU recency
+  AUDIO_LYRIC_CACHE.delete(cacheKey);
+  AUDIO_LYRIC_CACHE.set(cacheKey, val);
+  return val;
+}
+
+export function setCachedAudioLyrics(cacheKey, value) {
+  if (!cacheKey || !value) return;
+  if (AUDIO_LYRIC_CACHE.has(cacheKey)) {
+    AUDIO_LYRIC_CACHE.delete(cacheKey);
+  } else if (AUDIO_LYRIC_CACHE.size >= AUDIO_LYRIC_LRU_MAX) {
+    const oldestKey = AUDIO_LYRIC_CACHE.keys().next().value;
+    if (oldestKey !== undefined) AUDIO_LYRIC_CACHE.delete(oldestKey);
+  }
+  AUDIO_LYRIC_CACHE.set(cacheKey, value);
+}
 
 // Bangun katalog dan urutan tur KuroBot secara dinamis dari Single Source of Truth
 const TOUR_ORDER = TOOLS_CATALOG_DATA.map((item) => item.id);
@@ -45,17 +69,17 @@ function sanitizeEnvSecret(val) {
 }
 
 /**
- * Splits comma-separated API keys safely, removing whitespace, quotes, and invisible chars.
+ * Splits comma/newline-separated API keys safely, removing whitespace, quotes, and invisible chars.
  */
 export function parseKeyPool(...rawEnvValues) {
   const keys = [];
   const seen = new Set();
   for (const raw of rawEnvValues) {
     if (!raw) continue;
-    const parts = String(raw).split(',');
+    const parts = String(raw).split(/[\s,;\r\n]+/);
     for (const part of parts) {
       const clean = sanitizeEnvSecret(part);
-      if (clean.length > 10 && !seen.has(clean)) {
+      if (clean.length >= 4 && !seen.has(clean)) {
         seen.add(clean);
         keys.push(clean);
       }
@@ -89,8 +113,16 @@ function redactSecrets(text, extraSecrets = []) {
     .replace(/AIza[a-zA-Z0-9_-]{8,}/g, '[REDACTED_GEMINI]');
 }
 
+function cleanServerSungText(text) {
+  return String(text || '')
+    .replace(/[♪♫🎵🎶✨⭐★☆]/g, ' ')
+    .replace(/[\[(]\s*(music|musik|singing|song|vocals?|instrumental|applause|laughter|cheering|silence|blank_audio|inaudible|foreign)[^\])]*[\])]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isWhisperHallucination(text) {
-  const clean = String(text || '').trim();
+  const clean = cleanServerSungText(text);
   if (!clean) return true;
   if (WHISPER_HALLUCINATION_RE.test(clean)) return true;
   // Filter single-character or non-alphanumeric symbol spam
@@ -111,7 +143,9 @@ export function groupWhisperWordsToLines(words = [], segments = [], durationSec 
     let bucket = [];
     const flushBucket = () => {
       if (bucket.length === 0) return;
-      const joined = bucket.map((w) => String(w.word || w.text || '').trim()).filter(Boolean).join(' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+      const joined = cleanServerSungText(
+        bucket.map((w) => String(w.word || w.text || '').trim()).filter(Boolean).join(' ').replace(/\s+([.,!?;:])/g, '$1')
+      );
       if (!isWhisperHallucination(joined)) {
         const rawStart = Math.max(0, Number(bucket[0].start) || 0);
         const rawEnd = Math.min(safeMaxDur, Math.max(rawStart + 0.45, Number(bucket[bucket.length - 1].end) || (rawStart + 1.2)));
@@ -127,7 +161,7 @@ export function groupWhisperWordsToLines(words = [], segments = [], durationSec 
 
     for (let i = 0; i < words.length; i += 1) {
       const curr = words[i];
-      const wText = String(curr?.word ?? curr?.text ?? '').trim();
+      const wText = cleanServerSungText(curr?.word ?? curr?.text ?? '');
       if (!wText) continue;
 
       if (bucket.length > 0) {
@@ -148,7 +182,7 @@ export function groupWhisperWordsToLines(words = [], segments = [], durationSec 
     flushBucket();
   } else if (Array.isArray(segments) && segments.length > 0) {
     for (const seg of segments) {
-      const txt = String(seg?.text || '').trim();
+      const txt = cleanServerSungText(seg?.text || '');
       if (isWhisperHallucination(txt)) continue;
       const start = Math.max(0, Math.min(safeMaxDur - 0.3, Number(seg.start) || 0));
       const end = Math.max(start + 0.45, Math.min(safeMaxDur, Number(seg.end) || (start + 2.5)));
@@ -204,9 +238,10 @@ async function runGroqWhisperEngine({ audioBase64, mimeType, durationSec, langua
       form.append('file', new Blob([audioBytes], { type: mimeType }), `segment.${ext}`);
       form.append('model', modelName);
       form.append('response_format', 'verbose_json');
-      form.append('timestamp_granularities[]', 'segment');
       form.append('timestamp_granularities[]', 'word');
+      form.append('timestamp_granularities[]', 'segment');
       form.append('temperature', '0');
+      form.append('prompt', 'Sung song lyrics transcription. Write every sung word accurately.');
       if (languageHint && languageHint !== 'auto') {
         form.append('language', languageHint);
       }
@@ -223,6 +258,9 @@ async function runGroqWhisperEngine({ audioBase64, mimeType, durationSec, langua
       if (!upstream.ok) {
         const errMsg = payload?.error?.message || `HTTP ${upstream.status}`;
         errors.push(`Groq (${modelName}): ${redactSecrets(errMsg, [groqKey])}`);
+        if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
+          break; // Immediately rotate to next API key in pool
+        }
         continue;
       }
 
@@ -231,6 +269,12 @@ async function runGroqWhisperEngine({ audioBase64, mimeType, durationSec, langua
       const suggestedTitle = lines[0]?.text
         ? lines[0].text.split(/\s+/).slice(0, 4).join(' ')
         : 'Untitled Track';
+      const rawSample = String(payload?.text || '').slice(0, 140);
+
+      if (lines.length === 0) {
+        errors.push(`Groq (${modelName}): 0 sung lines extracted`);
+        continue;
+      }
 
       return {
         ok: true,
@@ -240,6 +284,12 @@ async function runGroqWhisperEngine({ audioBase64, mimeType, durationSec, langua
         detectedLanguage: detectedLang,
         suggestedTitle,
         lines,
+        diagnostics: {
+          modelId: modelName,
+          passUsed: 'cloud-groq',
+          rawTextSample: rawSample,
+          chunkCount: lines.length
+        },
         errors
       };
     } catch (err) {
@@ -305,6 +355,9 @@ async function runGeminiAudioEngine({ audioBase64, mimeType, durationSec, langua
       if (!upstream.ok) {
         const errMsg = payload?.error?.message || `HTTP ${upstream.status}`;
         errors.push(`Gemini (${modelName}): ${redactSecrets(errMsg, [geminiKey])}`);
+        if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
+          break; // Immediately rotate to next Gemini key in pool
+        }
         continue;
       }
 
@@ -355,6 +408,7 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
   const durationSec = Math.max(1, Math.min(90, Number(rawBody.durationSec) || 28));
   const offsetSec = Math.max(0, Number(rawBody.offsetSec) || 0);
   const languageHint = typeof rawBody.languageHint === 'string' ? rawBody.languageHint.trim() : 'auto';
+  const clientHash = typeof rawBody.audioHash === 'string' ? rawBody.audioHash.trim().slice(0, 128) : '';
 
   if (!audioBase64 || audioBase64.length < 120) {
     return res.status(400).json({
@@ -371,6 +425,18 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
       success: false,
       code: 'AUDIO_PAYLOAD_TOO_LARGE',
       message: 'Potongan audio terlalu besar (maksimal < 3.8 MB base64 per chunk).'
+    });
+  }
+
+  const audioHash = clientHash || crypto.createHash('sha256').update(audioBase64).digest('hex');
+  const cacheKey = `${audioHash}:${languageHint}`;
+  const cachedHit = getCachedAudioLyrics(cacheKey);
+  if (cachedHit) {
+    return res.status(200).json({
+      ...cachedHit,
+      cached: true,
+      offsetSec,
+      durationSec
     });
   }
 
@@ -400,17 +466,29 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
     });
     providerErrors.push(...(groqRes.errors || []));
     if (groqRes.ok) {
-      return res.status(200).json({
+      const okPayload = {
         ok: true,
         success: true,
         provider: groqRes.provider,
+        model: groqRes.model,
+        cached: false,
         offsetSec,
         durationSec,
         hasVocals: groqRes.hasVocals,
         detectedLanguage: groqRes.detectedLanguage,
         suggestedTitle: groqRes.suggestedTitle,
-        lines: groqRes.lines
-      });
+        lines: groqRes.lines,
+        diagnostics: groqRes.diagnostics || {
+          modelId: groqRes.model,
+          passUsed: 'cloud-groq',
+          rawTextSample: groqRes.lines[0]?.text || '',
+          chunkCount: groqRes.lines.length
+        }
+      };
+      if (groqRes.lines.length > 0) {
+        setCachedAudioLyrics(cacheKey, okPayload);
+      }
+      return res.status(200).json(okPayload);
     }
   }
 
@@ -425,17 +503,29 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
     });
     providerErrors.push(...(gemRes.errors || []));
     if (gemRes.ok) {
-      return res.status(200).json({
+      const okPayload = {
         ok: true,
         success: true,
         provider: gemRes.provider,
+        model: gemRes.model,
+        cached: false,
         offsetSec,
         durationSec,
         hasVocals: gemRes.hasVocals,
         detectedLanguage: gemRes.detectedLanguage,
         suggestedTitle: gemRes.suggestedTitle,
-        lines: gemRes.lines
-      });
+        lines: gemRes.lines,
+        diagnostics: {
+          modelId: gemRes.model,
+          passUsed: 'cloud-gemini',
+          rawTextSample: gemRes.lines[0]?.text || '',
+          chunkCount: gemRes.lines.length
+        }
+      };
+      if (gemRes.lines.length > 0) {
+        setCachedAudioLyrics(cacheKey, okPayload);
+      }
+      return res.status(200).json(okPayload);
     }
   }
 

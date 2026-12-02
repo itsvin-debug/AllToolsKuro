@@ -7,12 +7,15 @@ export { extractAudioMetadata, detectVocalSegments, countLyricsSyllables, verify
 export {
   MAX_CHUNK_SEC,
   TRANSCRIBE_SAMPLE_RATE,
+  computeAudioHash,
+  getClientAudioCache,
+  setClientAudioCache,
   encodeAudioSegmentToMonoWavBase64,
   formatTranscribedLinesToLrc,
   autoDetectLyricsFromAudio
 } from './audioAutoTranscribe.js';
-export { extractRaw16kMonoFloat32, buildVocalBoosted16kFloat32, extractVocalClarityFloat32 } from './vocalPreprocessor.js';
-export { cleanSungText, postProcessWhisperResult, postProcessWhisperChunks } from './whisperPostProcessor.js';
+export { extractRaw16kMonoFloat32, buildVocalBoosted16kFloat32, buildCenterVocal16kFloat32, extractVocalClarityFloat32 } from './vocalPreprocessor.js';
+export { cleanSungText, postProcessWhisperResult, deduplicateOverlappingLines, postProcessWhisperChunks } from './whisperPostProcessor.js';
 export { WHISPER_MODEL_IDS, runLocalWhisperTranscription } from './localWhisperClient.js';
 export { searchSyncedLyricsLrcLib, searchMultipleLrcLibCandidates } from './lrclibLookup.js';
 export { bakeCameraTrajectory, sampleCameraAtTime, stepSpringScalar } from './cameraRig.js';
