@@ -280,5 +280,19 @@ export const TOOLS_CATALOG_DATA = [
     "keywords": [
       "am premium", "ampro", "alight motion vip", "alight motion pro", "1 year vip", "magic link", "activator", "kuota am"
     ]
+  },
+  {
+    "id": "lyricMotion",
+    "category": "creative",
+    "iconKey": "Code2",
+    "defaultName": "Kinetic Lyric Studio",
+    "defaultDesc": "Buat video lirik & motion graphic 1080p 60FPS dari teks lirik, .LRC, atau live code JSON & JS dengan sinkron audio BPM.",
+    "defaultTag": "1080P STUDIO",
+    "staticTag": true,
+    "botSummary": "Studio pembuat video lirik kinetik 1080p 60FPS langsung di browser memakai input Teks Lirik/.LRC, Tap-Sync ketukan, atau live code JSON/Custom JS Canvas dengan 8 preset animasi dan sinkron beat audio otomatis.",
+    "howToUse": "Pilih tab Teks Lirik/.LRC atau Kode Langsung (JSON/JS), opsional tambahkan audio MP3/WAV dengan Start Offset (MM:SS) atau pakai slider BPM manual, pilih gaya preset dan rasio layar (9:16, 1:1, 16:9), pratinjau di Stage, lalu klik Generate Video HD 1080p.",
+    "keywords": [
+      "lyric motion", "kinetic typography", "video lirik", "lrc", "motion graphic", "kode lirik", "1080p", "bpm sync", "custom js", "choreography"
+    ]
   }
 ];

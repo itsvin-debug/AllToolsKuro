@@ -18,6 +18,7 @@ import { WaViewOnceView } from './features/wa-vault';
 import { WaSoundStickerView } from './features/wa-sound-sticker';
 import { CodeToVideoView } from './features/code-to-video';
 import { AmPremiumView } from './features/am-premium';
+import { LyricMotionView } from './features/lyric-motion';
 import { PngToPdfScreen } from './features/png-to-pdf';
 import { MediaCompressorScreen } from './features/media-compressor';
 import { QrStudioScreen } from './features/qr-studio';
@@ -376,6 +377,12 @@ export default function App() {
               onBack={() => handleNavigate('welcome')}
               onShowToast={handleShowToast}
               lang={settings.language || 'id'}
+            />
+          )}
+          {currentScreen === 'lyricMotion' && (
+            <LyricMotionView
+              onBack={() => handleNavigate('welcome')}
+              onShowToast={handleShowToast}
             />
           )}
           </ErrorBoundary>

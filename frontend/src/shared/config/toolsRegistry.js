@@ -18,7 +18,8 @@ import {
   Clapperboard,
   Volume2,
   Crown,
-  Wrench
+  Wrench,
+  Code2
 } from 'lucide-react';
 import { TOOLS_CATALOG_DATA } from './toolsMetadata.js';
 
@@ -42,7 +43,8 @@ const ICON_COMPONENTS = {
   Clapperboard,
   Volume2,
   Crown,
-  Wrench
+  Wrench,
+  Code2
 };
 
 // Sumber kebenaran tunggal UI & KuroBot: dibangun langsung dari TOOLS_CATALOG_DATA.
