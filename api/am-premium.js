@@ -1,19 +1,20 @@
 import crypto from 'node:crypto';
 import { getClientIp, validateRequestSecurity } from './_security.js';
 
-const DSMOTION_BASE_URL = 'https://am.dapjisync.my.id';
-const LIMIT_CACHE_TTL_MS = 10 * 1000;
+const JAKY_BASE_URL = 'https://api.jaky.dev';
+const DAILY_GLOBAL_LIMIT = 100;
+const ENDPOINT_COSTS = {
+  send: 1,
+  verify: 5,
+  bulk: 5
+};
 const SEND_COOLDOWN_MS = 15 * 1000;
 const MAX_REQUEST_BYTES = 16 * 1024;
 const UPSTREAM_TIMEOUT_MS = 15 * 1000;
-const UPSTREAM_RETRY_DELAY_MS = 600;
-const FALLBACK_LOCK_MS = 24 * 60 * 60 * 1000;
+const UPSTREAM_RETRY_DELAY_MS = 500;
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const KEY_PREFIX = ['amk', '_'].join('');
-const KEY_PREFIX_REGEX = new RegExp(`^${KEY_PREFIX}`, 'i');
-const TOKEN_EXTRACT_REGEX = new RegExp(`${KEY_PREFIX}[a-zA-Z0-9_-]{8,128}`, 'i');
-const VALID_API_KEY_HEADER_REGEX = /^[a-zA-Z0-9_-]{12,128}$/;
 
 const ALLOWED_MAGIC_LINK_HOSTS = [
   'alight-creative.firebaseapp.com',
@@ -21,73 +22,123 @@ const ALLOWED_MAGIC_LINK_HOSTS = [
   'firebaseapp.com'
 ];
 
-let globalLimitCache = {
-  data: null,
-  fetchedAt: 0
+let dailyQuotaTracker = {
+  cycleKey: '',
+  usedToday: 0,
+  remainingOverride: null,
+  authMode: 'API_KEY_ACTIVE'
 };
 
 const deviceLockMap = new Map();
 const sendCooldownMap = new Map();
 
-export function resolveCleanApiKey(overrideRawEnvKey = undefined) {
-  const rawEnvKey =
+// Keep token casing intact because Jaky.dev keys are case-sensitive.
+export function resolveCleanJakyKey(overrideRawEnvKey = undefined) {
+  const rawEnv =
     overrideRawEnvKey !== undefined
       ? String(overrideRawEnvKey || '')
-      : String(
-          process.env.API_KEYAMPRO ||
-          process.env.DSMOTION_API_KEY ||
-          process.env.AM_PREMIUM_API_KEY ||
-          ''
-        );
+      : String(process.env.JAKY_API_KEY || '');
+  const rawTrimmed = rawEnv.trim();
 
-  const rawTrimmed = rawEnvKey.trim();
-  // Strip control and zero-width chars while preserving spaces so surrounding labels stay separate from the token.
-  const normalizedSource = rawEnvKey.replace(
-    /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]+/g,
-    ''
-  );
-  const tokenMatch = normalizedSource.match(TOKEN_EXTRACT_REGEX);
-  const rawMatchedToken = tokenMatch ? tokenMatch[0] : '';
-  const fallbackClean = normalizedSource
-    .replace(/^\s*[^=:]+[=:]/, '')
+  const apiKey = rawEnv
+    .replace(/^[^=:]+=/, '')
     .replace(/[^\x21-\x7E]+/g, '')
+    .replace(/^x-jaky-key\s*:\s*/i, '')
     .replace(/^["'`]+|["'`]+$/g, '');
 
-  const apiKey = (rawMatchedToken || fallbackClean).replace(KEY_PREFIX_REGEX, KEY_PREFIX);
-  const hasPrefixAmk = Boolean(tokenMatch) || KEY_PREFIX_REGEX.test(apiKey);
-  const diagnostics = {
-    length: apiKey.length,
-    hasPrefixAmk
-  };
-
-  if (!apiKey) {
-    return {
-      ok: false,
-      code: 'MISSING_SERVER_ENV',
-      apiKey: '',
-      rawMatchedToken: '',
-      rawTrimmed,
-      diagnostics
-    };
-  }
-  if (!VALID_API_KEY_HEADER_REGEX.test(apiKey)) {
-    return {
-      ok: false,
-      code: 'INVALID_SERVER_ENV_FORMAT',
-      apiKey: '',
-      rawMatchedToken,
-      rawTrimmed,
-      diagnostics
-    };
-  }
   return {
-    ok: true,
-    code: null,
+    ok: Boolean(apiKey),
     apiKey,
-    rawMatchedToken,
-    rawTrimmed,
-    diagnostics
+    rawTrimmed
   };
+}
+
+export function getJakyJakartaResetWindow(nowMs = Date.now()) {
+  const safeNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const wibDate = new Date(safeNow + WIB_OFFSET_MS);
+  const year = wibDate.getUTCFullYear();
+  const month = String(wibDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(wibDate.getUTCDate()).padStart(2, '0');
+  const cycleKey = `${year}-${month}-${day}`;
+
+  // 00:00:00.000 WIB equals 17:00:00.000Z of the current WIB calendar date.
+  const nextMidnightUtcMs =
+    Date.UTC(year, wibDate.getUTCMonth(), wibDate.getUTCDate() + 1, 0, 0, 0, 0) - WIB_OFFSET_MS;
+  const secondsRemaining = Math.max(0, Math.floor((nextMidnightUtcMs - safeNow) / 1000));
+
+  return {
+    cycleKey,
+    resetAtMs: nextMidnightUtcMs,
+    resetAtIso: new Date(nextMidnightUtcMs).toISOString(),
+    secondsRemaining
+  };
+}
+
+function ensureQuotaCycle(nowMs = Date.now()) {
+  const win = getJakyJakartaResetWindow(nowMs);
+  if (dailyQuotaTracker.cycleKey !== win.cycleKey) {
+    const keyInfo = resolveCleanJakyKey();
+    dailyQuotaTracker = {
+      cycleKey: win.cycleKey,
+      usedToday: 0,
+      remainingOverride: null,
+      authMode: keyInfo.ok ? 'API_KEY_ACTIVE' : 'DIRECT_ENDPOINT_READY'
+    };
+  }
+  return win;
+}
+
+function buildPublicLimitSnapshot(nowMs = Date.now(), overrideCostPerReq = 1) {
+  const win = ensureQuotaCycle(nowMs);
+  const used = Math.min(DAILY_GLOBAL_LIMIT, Math.max(0, Number(dailyQuotaTracker.usedToday) || 0));
+  const remaining =
+    dailyQuotaTracker.remainingOverride !== null
+      ? Math.max(0, Math.min(DAILY_GLOBAL_LIMIT, dailyQuotaTracker.remainingOverride))
+      : Math.max(0, DAILY_GLOBAL_LIMIT - used);
+
+  return {
+    total: DAILY_GLOBAL_LIMIT,
+    remaining,
+    used: DAILY_GLOBAL_LIMIT - remaining,
+    costPerReq: Number(overrideCostPerReq) || 1,
+    cycleKey: win.cycleKey,
+    resetAt: win.resetAtIso,
+    secondsRemaining: win.secondsRemaining
+  };
+}
+
+function extractJakyQuotaRemaining(headers, data) {
+  const candidates = [
+    data?.remainingLimit,
+    data?.remaining_limit,
+    data?.quotaRemaining,
+    data?.quota?.remaining,
+    data?.limit?.remaining,
+    headers?.get?.('x-quota-remaining'),
+    headers?.get?.('x-daily-limit-remaining')
+  ];
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && String(val).trim() !== '' && Number.isFinite(Number(val))) {
+      return Math.max(0, Math.min(DAILY_GLOBAL_LIMIT, Number(val)));
+    }
+  }
+  return null;
+}
+
+function recordQuotaUsage(actionName, upstream, nowMs = Date.now()) {
+  ensureQuotaCycle(nowMs);
+  const cost = Number(upstream?.data?.costDeducted) || ENDPOINT_COSTS[actionName] || 1;
+  const headerRemaining = extractJakyQuotaRemaining(upstream?.headers, upstream?.data);
+  if (headerRemaining !== null) {
+    dailyQuotaTracker.remainingOverride = headerRemaining;
+    dailyQuotaTracker.usedToday = Math.max(0, DAILY_GLOBAL_LIMIT - headerRemaining);
+  } else {
+    dailyQuotaTracker.usedToday = Math.min(DAILY_GLOBAL_LIMIT, dailyQuotaTracker.usedToday + cost);
+  }
+  if (upstream?.authMode) {
+    dailyQuotaTracker.authMode = upstream.authMode;
+  }
+  return buildPublicLimitSnapshot(nowMs, cost);
 }
 
 function applyAmHeaders(res) {
@@ -98,10 +149,12 @@ function applyAmHeaders(res) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Device-Id');
 }
 
-function pruneExpiredState(nowMs) {
+function pruneExpiredState(nowMs, activeCycleKey) {
   if (deviceLockMap.size > 500) {
     for (const [k, rec] of deviceLockMap.entries()) {
-      if (!rec || nowMs >= rec.unlockAtMs) deviceLockMap.delete(k);
+      if (!rec || nowMs >= rec.unlockAtMs || rec.cycleKey !== activeCycleKey) {
+        deviceLockMap.delete(k);
+      }
     }
   }
   if (sendCooldownMap.size > 1000) {
@@ -131,15 +184,17 @@ function resolveDeviceIdentity(req, body) {
   };
 }
 
-function getDeviceLockStatus(identity, currentResetAt, nowMs = Date.now()) {
-  pruneExpiredState(nowMs);
+function getDeviceLockStatus(identity, nowMs = Date.now()) {
+  const win = getJakyJakartaResetWindow(nowMs);
+  pruneExpiredState(nowMs, win.cycleKey);
+
   const candidates = [identity.compositeKey];
   if (identity.devOnlyKey) candidates.push(identity.devOnlyKey);
 
   for (const key of candidates) {
     const rec = deviceLockMap.get(key);
     if (!rec) continue;
-    if (nowMs >= rec.unlockAtMs || (currentResetAt && rec.resetAt && currentResetAt !== rec.resetAt)) {
+    if (nowMs >= rec.unlockAtMs || rec.cycleKey !== win.cycleKey) {
       deviceLockMap.delete(key);
       continue;
     }
@@ -155,16 +210,12 @@ function getDeviceLockStatus(identity, currentResetAt, nowMs = Date.now()) {
   };
 }
 
-function lockDeviceForCycle(identity, limitObj, nowMs = Date.now()) {
-  const resetAt = typeof limitObj?.reset_at === 'string' && limitObj.reset_at.trim() ? limitObj.reset_at.trim() : null;
-  const parsedReset = resetAt ? Date.parse(resetAt) : NaN;
-  const unlockAtMs = Number.isFinite(parsedReset) && parsedReset > nowMs ? parsedReset : nowMs + FALLBACK_LOCK_MS;
-  const unlockAtIso = Number.isFinite(parsedReset) && parsedReset > nowMs ? resetAt : new Date(unlockAtMs).toISOString();
-
+function lockDeviceForCycle(identity, nowMs = Date.now()) {
+  const win = getJakyJakartaResetWindow(nowMs);
   const record = {
-    unlockAtMs,
-    unlockAtIso,
-    resetAt,
+    cycleKey: win.cycleKey,
+    unlockAtMs: win.resetAtMs,
+    unlockAtIso: win.resetAtIso,
     lockedAt: nowMs
   };
   deviceLockMap.set(identity.compositeKey, record);
@@ -176,8 +227,7 @@ function lockDeviceForCycle(identity, limitObj, nowMs = Date.now()) {
 
 function normalizeGmail(rawGmail) {
   const clean = String(rawGmail || '').trim().toLowerCase();
-  if (!clean || clean.length > 254) return '';
-  if (clean.includes('..')) return '';
+  if (!clean || clean.length > 254 || clean.includes('..')) return '';
   if (!/^[a-z0-9][a-z0-9._+-]{0,63}@gmail\.com$/.test(clean)) return '';
   return clean;
 }
@@ -205,87 +255,21 @@ function normalizeMagicLink(rawLink) {
   }
 }
 
-function sanitizeLimitPayload(raw) {
-  const src = raw?.limit && typeof raw.limit === 'object'
-    ? raw.limit
-    : (raw && typeof raw === 'object' ? raw : null);
-  if (!src) return null;
-
-  const hasLimitField =
-    'total' in src ||
-    'free_left' in src ||
-    'free_total' in src ||
-    'paid_left' in src ||
-    'reset_at' in src;
-  if (!hasLimitField) return null;
-
-  const freeLeft = Number.isFinite(Number(src.free_left)) ? Math.max(0, Number(src.free_left)) : 0;
-  const freeTotal = Number.isFinite(Number(src.free_total)) ? Math.max(freeLeft, Number(src.free_total)) : 0;
-  const paidLeft = Number.isFinite(Number(src.paid_left)) ? Math.max(0, Number(src.paid_left)) : 0;
-  const total = Number.isFinite(Number(src.total)) ? Math.max(0, Number(src.total)) : freeLeft + paidLeft;
-  const resetAt = typeof src.reset_at === 'string' && src.reset_at.trim() ? src.reset_at.trim() : null;
-  const freePeriod = typeof src.free_period === 'string' && src.free_period.trim() ? src.free_period.trim() : 'day';
-
-  return {
-    total,
-    free_left: freeLeft,
-    free_total: freeTotal,
-    free_period: freePeriod,
-    paid_left: paidLeft,
-    reset_at: resetAt
-  };
-}
-
-function sanitizePackages(rawPackages) {
-  if (!Array.isArray(rawPackages)) return undefined;
-  return rawPackages
-    .filter((pkg) => pkg && typeof pkg === 'object')
-    .slice(0, 12)
-    .map((pkg) => ({
-      ...(pkg.name ? { name: String(pkg.name) } : {}),
-      ...(pkg.planName ? { planName: String(pkg.planName) } : {}),
-      ...(pkg.duration ? { duration: String(pkg.duration) } : {}),
-      ...(pkg.description ? { description: String(pkg.description) } : {})
-    }));
-}
-
-function sanitizeUserData(rawUserData, fallbackEmail = '') {
-  const src = rawUserData && typeof rawUserData === 'object' ? rawUserData : {};
-  const email = String(src.email || fallbackEmail || '').trim();
-  const planName = String(src.planName || src.plan_name || src.plan || '1-Year VIP Pro').trim();
-  const orderId = String(src.orderId || src.order_id || '').trim();
-  const validUntil = String(src.validUntil || src.valid_until || src.expiresAt || src.expiredAt || '').trim();
-  const status = String(src.status || 'ACTIVE').trim();
-
-  return {
-    email,
-    planName,
-    orderId,
-    validUntil,
-    status
-  };
-}
-
-function mapUpstreamErrorMessage(status, fallbackMsg = '') {
-  if (status === 400) {
-    return 'Format Gmail atau Magic Link tidak valid. Pastikan Anda menyalin URL lengkap dari email Alight Motion.';
+export function redactSecret(text, secretCtx = '') {
+  let clean = String(text || '').trim();
+  if (!clean) return '';
+  const candidates = Array.isArray(secretCtx) ? secretCtx : [secretCtx];
+  for (const rawCandidate of candidates) {
+    const val = String(rawCandidate || '');
+    if (val && val.length >= 4 && clean.includes(val)) {
+      clean = clean.split(val).join('[REDACTED]');
+    }
+    const trimmed = val.trim();
+    if (trimmed && trimmed.length >= 4 && clean.includes(trimmed)) {
+      clean = clean.split(trimmed).join('[REDACTED]');
+    }
   }
-  if (status === 401) {
-    return 'Konfigurasi kunci layanan tidak valid. Hubungi admin.';
-  }
-  if (status === 402) {
-    return 'Kuota global hari ini sudah habis (0 tersisa). Silakan tunggu hitung mundur reset selesai.';
-  }
-  if (status === 403) {
-    return 'Akses dibatasi sementara oleh penyedia layanan.';
-  }
-  if (status === 429) {
-    return 'Terlalu banyak permintaan dalam waktu singkat. Tunggu beberapa detik lalu coba lagi.';
-  }
-  if (status >= 500) {
-    return 'Server aktivasi sedang sibuk atau maintenance. Coba beberapa saat lagi.';
-  }
-  return fallbackMsg || 'Terjadi kendala saat menghubungi server aktivasi.';
+  return clean;
 }
 
 async function parseJsonRequestBody(req) {
@@ -306,10 +290,10 @@ async function parseJsonRequestBody(req) {
         err.statusCode = 413;
         throw err;
       }
-      const rawBodyText = (Buffer.isBuffer(req.body) ? req.body.toString('utf8') : req.body).trim();
-      if (!rawBodyText) return {};
+      const rawText = (Buffer.isBuffer(req.body) ? req.body.toString('utf8') : req.body).trim();
+      if (!rawText) return {};
       try {
-        const parsed = JSON.parse(rawBodyText);
+        const parsed = JSON.parse(rawText);
         return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
       } catch {
         const err = new Error('Format JSON permintaan tidak valid.');
@@ -377,135 +361,6 @@ async function parseJsonRequestBody(req) {
   });
 }
 
-function redactSecret(text, secretCtx = '') {
-  let clean = String(text || '').trim();
-  if (!clean) return '';
-  const candidates = Array.isArray(secretCtx) ? secretCtx : [secretCtx];
-  for (const rawCandidate of candidates) {
-    const val = String(rawCandidate || '');
-    if (val && val.length >= 4 && clean.includes(val)) {
-      clean = clean.split(val).join('[REDACTED]');
-    }
-    const trimmed = val.trim();
-    if (trimmed && trimmed.length >= 4 && clean.includes(trimmed)) {
-      clean = clean.split(trimmed).join('[REDACTED]');
-    }
-  }
-  return clean;
-}
-
-function sanitizeSecretText(text, secretCtx) {
-  return redactSecret(text, secretCtx);
-}
-
-function extractUpstreamMessage(upstream, secretCtx) {
-  if (!upstream) return '';
-  if (upstream.isJson) {
-    const rawMessage = upstream.data?.message || upstream.data?.error || upstream.data?.detail || '';
-    return sanitizeSecretText(rawMessage, secretCtx);
-  }
-  const cleanText = String(upstream.rawText || '').replace(/\s+/g, ' ').trim();
-  if (!cleanText || /<html|<!doctype/i.test(cleanText)) return '';
-  return sanitizeSecretText(cleanText.slice(0, 220), secretCtx);
-}
-
-function buildDsmErrorMessage(upstream, apiKey) {
-  if (!upstream?.isJson) {
-    return `[DSM ${upstream?.status || 502}] Server DSMOTION mengembalikan respons non-JSON (kemungkinan maintenance atau terblokir jaringan/VPN).`;
-  }
-  const cleanUpstreamMsg = extractUpstreamMessage(upstream, apiKey);
-  if (cleanUpstreamMsg) {
-    return `[DSM ${upstream.status}] ${cleanUpstreamMsg}`;
-  }
-  return `[DSM ${upstream.status}] ${mapUpstreamErrorMessage(upstream.status)}`;
-}
-
-// Strict email-send quota detector; never apply this to POST /api/verif responses.
-function isSendEmailQuotaExceeded(upstream, secretCtx = '') {
-  const status = Number(upstream?.status || 0);
-  if (status === 503 || status === 502) return true;
-  const rawPieces = [
-    upstream?.data?.code,
-    upstream?.data?.error,
-    upstream?.data?.message,
-    upstream?.data?.detail,
-    upstream?.rawText
-  ]
-    .filter(Boolean)
-    .join(' ');
-  const sanitized = sanitizeSecretText(rawPieces, secretCtx);
-  return /quota[_\s-]*exceeded|batas\s+kuota\s+harian|kuota\s+harian\s+penuh/i.test(sanitized);
-}
-
-function buildAmEmailQuotaExceededBody(maybeLimit = null) {
-  return {
-    success: false,
-    code: 'AM_EMAIL_QUOTA_EXCEEDED',
-    resetHourWib: '15.00 WIB',
-    recommendedRetryWib: '15.05 WIB',
-    message: 'Server pengiriman email login dari Alight Motion sedang mencapai batas harian. Silakan coba lagi setelah reset pukul 15.00 WIB.',
-    ...(maybeLimit ? { limit: maybeLimit } : {})
-  };
-}
-
-function buildVerifFailureResponse(upstream, secretCtx, updatedLimit = null) {
-  const rawStatus = Number(upstream?.status || 0);
-  const upstreamMessage = extractUpstreamMessage(upstream, secretCtx);
-
-  let statusCode = rawStatus >= 400 ? rawStatus : 502;
-  let code = 'VERIF_UPSTREAM_UNAVAILABLE';
-  let message = '';
-
-  if (rawStatus === 400 || rawStatus === 422) {
-    statusCode = rawStatus;
-    code = 'VERIF_INVALID_LINK';
-    message = `[DSM ${rawStatus}] ${
-      upstreamMessage ||
-      'Magic Link tidak valid, sudah kadaluarsa, atau sudah pernah diklik sebelumnya. Minta link baru dan jangan klik link sebelum ditempel di sini.'
-    }`;
-  } else if (rawStatus === 402) {
-    statusCode = 402;
-    code = 'GLOBAL_LIMIT_EXHAUSTED';
-    message = 'Kuota limit harian API sudah habis (0 tersisa). Tunggu hingga timer reset selesai.';
-  } else if (rawStatus === 429) {
-    statusCode = 429;
-    code = 'RATE_LIMITED';
-    message = 'Terlalu banyak percobaan dalam waktu singkat. Tunggu beberapa detik lalu coba lagi.';
-  } else if (rawStatus === 401 || rawStatus === 403) {
-    statusCode = rawStatus;
-    code = 'VERIF_UNAUTHORIZED';
-    message = `[DSM ${rawStatus}] ${upstreamMessage || mapUpstreamErrorMessage(rawStatus)}`;
-  } else if (rawStatus >= 500 || !upstream?.ok || !upstream?.isJson) {
-    statusCode = rawStatus >= 400 ? rawStatus : 502;
-    code = 'VERIF_UPSTREAM_UNAVAILABLE';
-    message = `[DSM ${rawStatus || 502}] ${
-      upstreamMessage ||
-      'Server verifikasi DSMOTION sedang maintenance atau gagal memproses link ini. Catatan: jika link diambil dari aplikasi AM Android dan terus ditolak, server DSMOTION kemungkinan hanya menerima link dari sesi Web Auth saat /api/send sedang normal.'
-    }`;
-  } else {
-    statusCode = 400;
-    code = 'VERIF_INVALID_LINK';
-    message = `[DSM ${rawStatus || 200}] ${
-      upstreamMessage ||
-      'Magic Link tidak valid atau gagal mengaktifkan status VIP Pro. Pastikan link belum pernah dibuka sebelumnya.'
-    }`;
-  }
-
-  return {
-    statusCode,
-    body: {
-      success: false,
-      code,
-      upstreamStatus: rawStatus || 502,
-      ...(upstreamMessage ? { upstreamMessage } : {}),
-      authenticated: Boolean(upstream?.data?.authenticated),
-      premiumActive: Boolean(upstream?.data?.premiumActive),
-      message,
-      ...(updatedLimit ? { limit: updatedLimit } : {})
-    }
-  };
-}
-
 function isRetryableNetworkError(err) {
   const code = String(err?.code || err?.cause?.code || '').toUpperCase();
   const msg = String(err?.message || '').toLowerCase();
@@ -521,20 +376,73 @@ function isRetryableNetworkError(err) {
   );
 }
 
-async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload = null, redactList = [] } = {}) {
-  const secretsToRedact = redactList.length > 0 ? redactList : [apiKey];
+function isJakyPositive(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (data.status === false || data.success === false) return false;
+  return data.status === true || data.success === true;
+}
+
+function extractJakyMessage(upstream, redactSecrets) {
+  if (!upstream) return '';
+  if (upstream.isJson) {
+    const msg =
+      upstream.data?.msg ||
+      upstream.data?.message ||
+      upstream.data?.error ||
+      upstream.data?.result?.message ||
+      '';
+    return redactSecret(msg, redactSecrets);
+  }
+  const compact = String(upstream.rawText || '').replace(/\s+/g, ' ').trim();
+  if (!compact || /<html|<!doctype/i.test(compact)) return '';
+  return redactSecret(compact.slice(0, 220), redactSecrets);
+}
+
+function shouldTriggerKeyFallback(resObj, redactSecrets) {
+  if (!resObj) return true;
+  if ([401, 402, 403, 429].includes(Number(resObj.status))) {
+    return true;
+  }
+  if (!resObj.ok || !isJakyPositive(resObj.data)) {
+    const combined = [
+      resObj.data?.msg,
+      resObj.data?.message,
+      resObj.data?.error,
+      resObj.rawText
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const sanitized = redactSecret(combined, redactSecrets);
+    return /invalid\s+key|invalid\s+or\s+inactive\s+api\s+key|unauthorized|forbidden|limit|quota|expired|missing\s+key|api\s+key\s+is\s+missing/i.test(
+      sanitized
+    );
+  }
+  return false;
+}
+
+async function executeJakyPost(endpointPath, payload, { useKey = false, apiKey = '', redactSecrets = [] } = {}) {
+  const headers = useKey && apiKey
+    ? {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'x-jaky-key': apiKey,
+        'User-Agent': BROWSER_USER_AGENT
+      }
+    : {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Origin': 'https://api.jaky.dev',
+        'Referer': 'https://api.jaky.dev/playground',
+        'User-Agent': BROWSER_USER_AGENT
+      };
+
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetch(`${DSMOTION_BASE_URL}${endpointPath}`, {
-        method,
+      const response = await fetch(`${JAKY_BASE_URL}${endpointPath}`, {
+        method: 'POST',
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-        headers: {
-          'Accept': 'application/json',
-          'User-Agent': BROWSER_USER_AGENT,
-          'x-apikey': apiKey,
-          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {})
-        },
-        ...(method === 'POST' && payload ? { body: JSON.stringify(payload) } : {})
+        headers,
+        body: JSON.stringify(payload || {})
       });
 
       const rawText = await response.text();
@@ -557,45 +465,195 @@ async function callUpstreamJson(endpointPath, apiKey, { method = 'GET', payload 
       }
 
       if (!isJson) {
-        const preview = redactSecret(rawText.replace(/\s+/g, ' ').trim().slice(0, 140), secretsToRedact);
-        console.warn(`[AM-PREMIUM] Upstream ${endpointPath} HTTP ${response.status} non-JSON: ${preview || '(empty)'}`);
-      } else if (!response.ok || parsedJson?.success === false) {
-        const msg = redactSecret(parsedJson?.message || parsedJson?.error || '', secretsToRedact);
-        console.warn(`[AM-PREMIUM] Upstream ${endpointPath} HTTP ${response.status}: ${msg || 'no detail'}`);
+        const preview = redactSecret(rawText.replace(/\s+/g, ' ').trim().slice(0, 140), redactSecrets);
+        console.warn(`[AM-PREMIUM] Jaky ${endpointPath} HTTP ${response.status} non-JSON: ${preview || '(empty)'}`);
+      } else if (!response.ok || !isJakyPositive(parsedJson)) {
+        const detail = redactSecret(parsedJson?.msg || parsedJson?.message || '', redactSecrets);
+        console.warn(`[AM-PREMIUM] Jaky ${endpointPath} HTTP ${response.status}: ${detail || 'upstream failure'}`);
       }
 
       return {
         ok: response.ok,
         status: response.status,
+        headers: response.headers,
         isJson,
-        rawText: redactSecret(rawText, secretsToRedact),
+        rawText: redactSecret(rawText, redactSecrets),
         data: parsedJson || {}
       };
     } catch (err) {
-      const errCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Unknown error', secretsToRedact);
+      const cause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       if (attempt === 0 && isRetryableNetworkError(err)) {
-        console.warn(`[AM-PREMIUM] Upstream ${endpointPath} network retry (${errCause})...`);
+        console.warn(`[AM-PREMIUM] Jaky ${endpointPath} retry (${cause})...`);
         await new Promise((resolve) => setTimeout(resolve, UPSTREAM_RETRY_DELAY_MS));
         continue;
       }
-      console.error(`[AM-PREMIUM] Upstream ${endpointPath} network error: ${errCause}`);
       throw err;
     }
   }
 }
 
-function isCacheFresh(nowMs) {
-  if (!globalLimitCache.data || nowMs - globalLimitCache.fetchedAt >= LIMIT_CACHE_TTL_MS) {
-    return false;
-  }
-  const resetAt = globalLimitCache.data.limit?.reset_at;
-  if (resetAt) {
-    const resetMs = Date.parse(resetAt);
-    if (Number.isFinite(resetMs) && nowMs >= resetMs) {
-      return false;
+export async function callJakyWithAutoFallback(endpointPath, payload, overrideKeyInfo = undefined) {
+  const keyInfo = overrideKeyInfo || resolveCleanJakyKey();
+  const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
+
+  let stage1Result = null;
+  let stage1Error = null;
+
+  // Stage 1: Authenticated call when JAKY_API_KEY is available.
+  if (keyInfo.ok) {
+    try {
+      stage1Result = await executeJakyPost(endpointPath, payload, {
+        useKey: true,
+        apiKey: keyInfo.apiKey,
+        redactSecrets
+      });
+
+      if (stage1Result.ok && isJakyPositive(stage1Result.data)) {
+        return {
+          ...stage1Result,
+          authMode: 'API_KEY_ACTIVE',
+          usedFallback: false,
+          redactSecrets
+        };
+      }
+
+      if (!shouldTriggerKeyFallback(stage1Result, redactSecrets)) {
+        return {
+          ...stage1Result,
+          authMode: 'API_KEY_ACTIVE',
+          usedFallback: false,
+          redactSecrets
+        };
+      }
+
+      console.warn(`[AM-PREMIUM] Key auth gagal (${stage1Result.status}) di ${endpointPath}, beralih ke fallback endpoint langsung.`);
+    } catch (err) {
+      stage1Error = err;
+      console.warn(`[AM-PREMIUM] Key auth network error di ${endpointPath}, mencoba fallback endpoint langsung.`);
     }
+  } else {
+    console.warn(`[AM-PREMIUM] JAKY_API_KEY kosong, menggunakan jalur endpoint langsung tanpa key.`);
   }
-  return true;
+
+  // Stage 2: Direct keyless endpoint fallback so API key/quota failure never stalls requests.
+  try {
+    const stage2Result = await executeJakyPost(endpointPath, payload, {
+      useKey: false,
+      redactSecrets
+    });
+
+    if (stage2Result.ok && isJakyPositive(stage2Result.data)) {
+      return {
+        ...stage2Result,
+        authMode: 'DIRECT_ENDPOINT_FALLBACK',
+        usedFallback: true,
+        redactSecrets
+      };
+    }
+
+    const bestResult =
+      stage1Result?.status === 429 && stage2Result.status === 401
+        ? stage1Result
+        : stage2Result;
+
+    return {
+      ...bestResult,
+      authMode: 'DIRECT_ENDPOINT_FALLBACK',
+      usedFallback: true,
+      redactSecrets
+    };
+  } catch (err) {
+    if (stage1Result) {
+      return {
+        ...stage1Result,
+        authMode: 'API_KEY_ACTIVE',
+        usedFallback: false,
+        redactSecrets
+      };
+    }
+    throw err || stage1Error;
+  }
+}
+
+function buildFriendlyJakyError(upstream, fallbackContextMsg) {
+  const status = Number(upstream?.status || 502);
+  const rawMsg = extractJakyMessage(upstream, upstream?.redactSecrets);
+  const lower = rawMsg.toLowerCase();
+
+  let code = 'JAKY_UPSTREAM_ERROR';
+  let httpStatus = status >= 400 ? status : 502;
+  let message = rawMsg || fallbackContextMsg;
+
+  if (status === 400) {
+    code = 'INVALID_PARAMETERS';
+    message = rawMsg || 'Parameter email atau Magic Link tidak valid.';
+  } else if (status === 429 || /daily request quota|quota reached/i.test(lower)) {
+    code = 'DAILY_QUOTA_EXHAUSTED';
+    httpStatus = 429;
+    message = 'Kuota permintaan harian (100 limit) telah habis. Layanan otomatis terbuka kembali pada 00:00 WIB.';
+  } else if (status === 401 || status === 403 || /api key is missing|invalid or inactive api key/i.test(lower)) {
+    code = 'KEY_AND_FALLBACK_REJECTED';
+    message = rawMsg || 'Autentikasi API dan fallback endpoint langsung belum diizinkan oleh server.';
+  } else if (status >= 500) {
+    code = 'JAKY_SERVER_BUSY';
+    message = rawMsg || 'Server aktivasi sedang sibuk sementara. Silakan coba beberapa saat lagi.';
+  }
+
+  return { httpStatus, code, message };
+}
+
+function extractIsoExpiry(rawContainer, fallbackNowMs) {
+  const expiryMs = Number(
+    rawContainer?.expiryTimeMillis ||
+      rawContainer?.expiresAtMs ||
+      rawContainer?.result?.expiryTimeMillis ||
+      0
+  );
+  if (Number.isFinite(expiryMs) && expiryMs > fallbackNowMs) {
+    return new Date(expiryMs).toISOString();
+  }
+  const isoCandidate = String(
+    rawContainer?.validUntil ||
+      rawContainer?.valid_until ||
+      rawContainer?.expiresAt ||
+      rawContainer?.expiredAt ||
+      ''
+  ).trim();
+  return isoCandidate || '';
+}
+
+function sanitizeBulkUserData(rawData, nowMs) {
+  const account = Array.isArray(rawData?.data)
+    ? rawData.data[0]
+    : rawData?.result || rawData;
+  const firstUser = Array.isArray(account?.user?.users) ? account.user.users[0] : null;
+  const premiumResult = account?.premium?.result || account?.premium || rawData?.result || account;
+
+  return {
+    email: String(account?.email || firstUser?.email || '').trim(),
+    password: String(account?.password || '').trim(),
+    mailAccessUrl: String(account?.mailAccessUrl || rawData?.mailAccessUrl || 'https://mail.tm').trim(),
+    instructions: String(account?.instructions || rawData?.instructions || '').trim(),
+    planName: '1-Year VIP Pro',
+    orderId: String(firstUser?.localId || account?.orderId || account?.uid || '').trim(),
+    validUntil: extractIsoExpiry(premiumResult, nowMs),
+    status: 'ACTIVE'
+  };
+}
+
+function sanitizeVerifyUserData(rawData, fallbackEmail, nowMs) {
+  const resultObj = rawData?.result && typeof rawData.result === 'object' ? rawData.result : rawData;
+  const userObj = resultObj?.userData || resultObj?.user || resultObj;
+  const firstUser = Array.isArray(userObj?.users) ? userObj.users[0] : userObj;
+  const premiumResult = resultObj?.premium?.result || resultObj?.premium || resultObj;
+
+  return {
+    email: String(firstUser?.email || userObj?.email || fallbackEmail || '').trim(),
+    planName: String(resultObj?.planName || resultObj?.plan || '1-Year VIP Pro').trim(),
+    orderId: String(firstUser?.localId || resultObj?.orderId || resultObj?.order_id || resultObj?.uid || '').trim(),
+    validUntil: extractIsoExpiry(premiumResult, nowMs),
+    status: 'ACTIVE'
+  };
 }
 
 function getQueryParam(req, key) {
@@ -627,12 +685,6 @@ function getActionName(req, body) {
   return req.method === 'GET' ? 'limit' : '';
 }
 
-function wantsFreshLimit(req, body) {
-  const queryFresh = getQueryParam(req, 'fresh').toLowerCase();
-  if (queryFresh === '1' || queryFresh === 'true') return true;
-  return body?.fresh === true || body?.fresh === '1';
-}
-
 export default async function handler(req, res) {
   applyAmHeaders(res);
 
@@ -662,117 +714,54 @@ export default async function handler(req, res) {
     });
   }
 
-  const keyInfo = resolveCleanApiKey();
-  if (!keyInfo.ok) {
-    if (keyInfo.code === 'INVALID_SERVER_ENV_FORMAT') {
-      console.error('[AM-PREMIUM] Format API_KEYAMPRO tidak valid untuk header HTTP.', keyInfo.diagnostics);
-      return res.status(503).json({
-        success: false,
-        code: 'INVALID_SERVER_ENV_FORMAT',
-        checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
-        diagnostics: keyInfo.diagnostics,
-        message: 'Format API_KEYAMPRO di server mengandung karakter tidak valid. Pastikan hanya menyalin kode kunci asli tanpa teks tambahan.'
-      });
-    }
-    console.error('[AM-PREMIUM] Environment variable kunci layanan belum terbaca di server.', keyInfo.diagnostics);
-    return res.status(503).json({
-      success: false,
-      code: 'MISSING_SERVER_ENV',
-      checkedVars: ['API_KEYAMPRO', 'DSMOTION_API_KEY'],
-      diagnostics: keyInfo.diagnostics,
-      message: 'Layanan sedang dalam konfigurasi server (Environment Variable API_KEYAMPRO belum terbaca di server).'
+  const action = getActionName(req, parsedBody);
+  const nowMs = Date.now();
+  const keyInfo = resolveCleanJakyKey();
+  const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
+  const identity = resolveDeviceIdentity(req, parsedBody);
+
+  ensureQuotaCycle(nowMs);
+
+  // Action 1: Status kuota harian (100 limit), countdown reset 00:00 WIB, & mode jalur aktif
+  if (req.method === 'GET' || action === 'limit') {
+    const lockState = getDeviceLockStatus(identity, nowMs);
+    const limitSnapshot = buildPublicLimitSnapshot(nowMs, 1);
+    const activeAuthMode =
+      dailyQuotaTracker.authMode === 'DIRECT_ENDPOINT_FALLBACK'
+        ? 'DIRECT_ENDPOINT_FALLBACK'
+        : keyInfo.ok
+          ? 'API_KEY_ACTIVE'
+          : 'DIRECT_ENDPOINT_READY';
+
+    return res.status(200).json({
+      success: true,
+      limit: limitSnapshot,
+      deviceLocked: lockState.deviceLocked,
+      deviceUnlockAt: lockState.deviceUnlockAt,
+      authMode: activeAuthMode,
+      serverNow: new Date(nowMs).toISOString()
     });
   }
 
-  const apiKey = keyInfo.apiKey;
-  const redactSecrets = [keyInfo.apiKey, keyInfo.rawMatchedToken, keyInfo.rawTrimmed].filter(Boolean);
-  const action = getActionName(req, parsedBody);
-  const nowMs = Date.now();
-  const identity = resolveDeviceIdentity(req, parsedBody);
-  const bypassCache = wantsFreshLimit(req, parsedBody);
-
-  // Action 1: Cek kuota global & waktu reset dengan cache 10 detik (bypass jika ?fresh=1)
-  if (req.method === 'GET' || action === 'limit') {
-    try {
-      if (!bypassCache && isCacheFresh(nowMs)) {
-        const cached = globalLimitCache.data;
-        const lockState = getDeviceLockStatus(identity, cached.limit?.reset_at, nowMs);
-        return res.status(200).json({
-          success: true,
-          limit: cached.limit,
-          ...(cached.packages ? { packages: cached.packages } : {}),
-          deviceLocked: lockState.deviceLocked,
-          deviceUnlockAt: lockState.deviceUnlockAt,
-          serverNow: new Date(nowMs).toISOString()
-        });
-      }
-
-      const upstream = await callUpstreamJson('/api/limit', apiKey, { method: 'GET', redactList: redactSecrets });
-      if (!upstream.ok || !upstream.isJson || upstream.data?.success === false) {
-        if (globalLimitCache.data && upstream.status === 429) {
-          const fallbackCached = globalLimitCache.data;
-          const lockState = getDeviceLockStatus(identity, fallbackCached.limit?.reset_at, nowMs);
-          return res.status(200).json({
-            success: true,
-            limit: fallbackCached.limit,
-            ...(fallbackCached.packages ? { packages: fallbackCached.packages } : {}),
-            deviceLocked: lockState.deviceLocked,
-            deviceUnlockAt: lockState.deviceUnlockAt,
-            serverNow: new Date(nowMs).toISOString()
-          });
-        }
-        return res.status(upstream.status >= 400 ? upstream.status : 502).json({
-          success: false,
-          message: buildDsmErrorMessage(upstream, redactSecrets)
-        });
-      }
-
-      const limit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
-      const packages = sanitizePackages(upstream.data?.packages);
-      if (limit) {
-        globalLimitCache = {
-          data: { limit, packages },
-          fetchedAt: Date.now()
-        };
-      }
-
-      const currentTimeMs = Date.now();
-      const lockState = getDeviceLockStatus(identity, limit?.reset_at, currentTimeMs);
-      return res.status(200).json({
-        success: true,
-        limit,
-        ...(packages ? { packages } : {}),
-        deviceLocked: lockState.deviceLocked,
-        deviceUnlockAt: lockState.deviceUnlockAt,
-        serverNow: new Date(currentTimeMs).toISOString()
-      });
-    } catch (err) {
-      const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
-      return res.status(503).json({
-        success: false,
-        message: `[DSM NET] Gagal menghubungi server DSMOTION (${netCause}).`
-      });
-    }
-  }
-
-  // Action 2: Kirim Magic Link ke Gmail (tanpa mengunci jatah harian perangkat)
+  // Action 2: Kirim Magic Link ke Gmail (cost 1 limit)
   if (action === 'send') {
-    const cleanGmail = normalizeGmail(parsedBody?.gmail);
-    if (!cleanGmail) {
+    const cleanEmail = normalizeGmail(parsedBody?.gmail || parsedBody?.email);
+    if (!cleanEmail) {
       return res.status(400).json({
         success: false,
+        code: 'INVALID_GMAIL',
         message: 'Format Gmail tidak valid. Gunakan alamat @gmail.com yang aktif.'
       });
     }
 
-    const currentResetAt = globalLimitCache.data?.limit?.reset_at || null;
-    const lockState = getDeviceLockStatus(identity, currentResetAt, nowMs);
+    const lockState = getDeviceLockStatus(identity, nowMs);
     if (lockState.deviceLocked) {
       return res.status(429).json({
         success: false,
+        code: 'DEVICE_DAILY_LOCKED',
         deviceLocked: true,
         deviceUnlockAt: lockState.deviceUnlockAt,
-        message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Tunggu hingga waktu reset.'
+        message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Terbuka kembali pukul 00:00 WIB.'
       });
     }
 
@@ -782,6 +771,7 @@ export default async function handler(req, res) {
       const waitSec = Math.max(1, Math.ceil((SEND_COOLDOWN_MS - elapsedSinceSend) / 1000));
       return res.status(429).json({
         success: false,
+        code: 'SEND_COOLDOWN',
         cooldownSec: waitSec,
         message: `Tunggu ${waitSec} detik sebelum mengirim ulang Magic Link.`
       });
@@ -789,123 +779,119 @@ export default async function handler(req, res) {
 
     try {
       sendCooldownMap.set(identity.compositeKey, nowMs);
-      const upstream = await callUpstreamJson('/api/send', apiKey, {
-        method: 'POST',
-        payload: { gmail: cleanGmail },
-        redactList: redactSecrets
+      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/send', {
+        email: cleanEmail
       });
 
-      const maybeLimit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
-      if (maybeLimit) {
-        globalLimitCache = {
-          data: { ...(globalLimitCache.data || {}), limit: maybeLimit },
-          fetchedAt: Date.now()
-        };
-      }
-
-      if (!upstream.ok || !upstream.isJson || upstream.data?.success === false) {
-        if (isSendEmailQuotaExceeded(upstream, redactSecrets)) {
-          sendCooldownMap.delete(identity.compositeKey);
-          return res.status(503).json(buildAmEmailQuotaExceededBody(maybeLimit));
+      if (!upstream.ok || !isJakyPositive(upstream.data)) {
+        if (upstream.status === 429 && /daily request quota/i.test(extractJakyMessage(upstream, redactSecrets))) {
+          dailyQuotaTracker.usedToday = DAILY_GLOBAL_LIMIT;
         }
         if (upstream.status < 500 && upstream.status !== 429) {
           sendCooldownMap.delete(identity.compositeKey);
         }
-        return res.status(upstream.status >= 400 ? upstream.status : 502).json({
+        const errInfo = buildFriendlyJakyError(upstream, 'Gagal mengirim Magic Link ke Gmail Anda.');
+        return res.status(errInfo.httpStatus).json({
           success: false,
-          message: buildDsmErrorMessage(upstream, redactSecrets),
-          ...(maybeLimit ? { limit: maybeLimit } : {})
+          code: errInfo.code,
+          message: errInfo.message,
+          authMode: upstream.authMode,
+          limit: buildPublicLimitSnapshot(Date.now(), ENDPOINT_COSTS.send)
         });
       }
 
+      const updatedLimit = recordQuotaUsage('send', upstream, Date.now());
+      const upstreamMsg = extractJakyMessage(upstream, upstream.redactSecrets);
       return res.status(200).json({
         success: true,
-        email: String(upstream.data?.email || cleanGmail),
-        message: redactSecret(
-          upstream.data?.message || `Magic Link berhasil dikirim ke ${cleanGmail}. Cek Kotak Masuk atau folder Spam.`,
-          redactSecrets
-        ),
+        email: cleanEmail,
+        message: upstreamMsg || `Magic Link berhasil dikirim ke ${cleanEmail}. Cek Kotak Masuk atau folder Spam.`,
         cooldownSec: 15,
-        ...(maybeLimit ? { limit: maybeLimit } : {})
+        authMode: upstream.authMode,
+        limit: updatedLimit
       });
     } catch (err) {
       sendCooldownMap.delete(identity.compositeKey);
       const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
-        message: `[DSM NET] Gagal mengirim Magic Link ke server DSMOTION (${netCause}).`
+        code: 'UPSTREAM_NETWORK_ERROR',
+        message: `Gagal terhubung ke server aktivasi (${netCause}). Silakan coba beberapa detik lagi.`
       });
     }
   }
 
-  // Action 3: Verifikasi Magic Link & aktifkan paket 1-Year VIP Pro
-  if (action === 'verif') {
-    const cleanGmail = normalizeGmail(parsedBody?.gmail);
-    const cleanLink = normalizeMagicLink(parsedBody?.link);
-    if (!cleanGmail) {
+  // Action 3: Verifikasi Magic Link & aktifkan 1-Year VIP Pro (cost 5 limit)
+  if (action === 'verify' || action === 'verif') {
+    const cleanEmail = normalizeGmail(parsedBody?.gmail || parsedBody?.email);
+    const cleanLink = normalizeMagicLink(parsedBody?.link || parsedBody?.url);
+    if (!cleanEmail) {
       return res.status(400).json({
         success: false,
-        code: 'VERIF_INVALID_GMAIL',
+        code: 'VERIFY_INVALID_GMAIL',
         message: 'Alamat Gmail tujuan wajib diisi dengan format @gmail.com yang aktif.'
       });
     }
     if (!cleanLink) {
       return res.status(400).json({
         success: false,
-        code: 'VERIF_INVALID_LINK',
+        code: 'VERIFY_INVALID_LINK',
         message: 'Magic Link tidak valid. Pastikan link diawali https:// dari domain Alight Motion / Firebase dan mengandung token (oobCode= atau link=).'
       });
     }
 
-    const currentResetAt = globalLimitCache.data?.limit?.reset_at || null;
-    const lockState = getDeviceLockStatus(identity, currentResetAt, nowMs);
+    const lockState = getDeviceLockStatus(identity, nowMs);
     if (lockState.deviceLocked) {
       return res.status(429).json({
         success: false,
         code: 'DEVICE_DAILY_LOCKED',
         deviceLocked: true,
         deviceUnlockAt: lockState.deviceUnlockAt,
-        message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Tunggu hingga waktu reset.'
+        message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Terbuka kembali pukul 00:00 WIB.'
       });
     }
 
     try {
-      const upstream = await callUpstreamJson('/api/verif', apiKey, {
-        method: 'POST',
-        payload: { gmail: cleanGmail, link: cleanLink },
-        redactList: redactSecrets
+      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/verify', {
+        email: cleanEmail,
+        link: cleanLink
       });
 
-      const updatedLimit = sanitizeLimitPayload(upstream.data?.limit || upstream.data);
-      if (updatedLimit) {
-        globalLimitCache = {
-          data: { ...(globalLimitCache.data || {}), limit: updatedLimit },
-          fetchedAt: Date.now()
-        };
+      if (!upstream.ok || !isJakyPositive(upstream.data)) {
+        if (upstream.status === 429 && /daily request quota/i.test(extractJakyMessage(upstream, redactSecrets))) {
+          dailyQuotaTracker.usedToday = DAILY_GLOBAL_LIMIT;
+        }
+        const errInfo = buildFriendlyJakyError(
+          upstream,
+          'Magic Link tidak valid, kadaluarsa, atau gagal memverifikasi akun.'
+        );
+        return res.status(errInfo.httpStatus).json({
+          success: false,
+          code: errInfo.code,
+          authenticated: false,
+          premiumActive: false,
+          message: errInfo.message,
+          authMode: upstream.authMode,
+          limit: buildPublicLimitSnapshot(Date.now(), ENDPOINT_COSTS.verify)
+        });
       }
 
-      if (!upstream.ok || !upstream.isJson || upstream.data?.success !== true || upstream.data?.premiumActive !== true) {
-        const mappedFailure = buildVerifFailureResponse(upstream, redactSecrets, updatedLimit);
-        return res.status(mappedFailure.statusCode).json(mappedFailure.body);
-      }
-
-      const activeLimit = updatedLimit || globalLimitCache.data?.limit || null;
-      const lockedRecord = lockDeviceForCycle(identity, activeLimit, Date.now());
-      const userData = sanitizeUserData(
-        { ...upstream.data, ...(upstream.data?.userData || {}) },
-        cleanGmail
-      );
+      const nowAfterMs = Date.now();
+      const updatedLimit = recordQuotaUsage('verify', upstream, nowAfterMs);
+      const lockedRecord = lockDeviceForCycle(identity, nowAfterMs);
+      const userData = sanitizeVerifyUserData(upstream.data, cleanEmail, nowAfterMs);
 
       return res.status(200).json({
         success: true,
-        authenticated: Boolean(upstream.data?.authenticated ?? true),
+        mode: 'verify',
+        authenticated: true,
         premiumActive: true,
         userData,
-        message: redactSecret(
-          upstream.data?.message || 'Status Alight Motion 1-Year VIP Pro berhasil diaktifkan.',
-          redactSecrets
-        ),
-        limit: activeLimit,
+        message:
+          extractJakyMessage(upstream, upstream.redactSecrets) ||
+          'Status Alight Motion 1-Year VIP Pro berhasil diaktifkan.',
+        authMode: upstream.authMode,
+        limit: updatedLimit,
         deviceLocked: true,
         deviceUnlockAt: lockedRecord.unlockAtIso
       });
@@ -913,14 +899,84 @@ export default async function handler(req, res) {
       const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
-        code: 'VERIF_UPSTREAM_UNAVAILABLE',
-        message: `[DSM NET] Gagal memverifikasi Magic Link ke server DSMOTION (${netCause}).`
+        code: 'UPSTREAM_NETWORK_ERROR',
+        message: `Gagal memverifikasi Magic Link (${netCause}). Jatah perangkat Anda tidak terpotong.`
+      });
+    }
+  }
+
+  // Action 4: Generate 1 akun VIP Pro baru secara instan (cost 5 limit)
+  if (action === 'bulk') {
+    const lockState = getDeviceLockStatus(identity, nowMs);
+    if (lockState.deviceLocked) {
+      return res.status(429).json({
+        success: false,
+        code: 'DEVICE_DAILY_LOCKED',
+        deviceLocked: true,
+        deviceUnlockAt: lockState.deviceUnlockAt,
+        message: 'Perangkat Anda sudah menggunakan jatah 1x hari ini. Terbuka kembali pukul 00:00 WIB.'
+      });
+    }
+
+    try {
+      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/bulk', {
+        count: 1
+      });
+
+      const nowAfterMs = Date.now();
+      const userData = sanitizeBulkUserData(upstream.data, nowAfterMs);
+      const bulkSucceeded =
+        upstream.ok &&
+        isJakyPositive(upstream.data) &&
+        Boolean(userData.email) &&
+        upstream.data?.successful !== 0;
+
+      if (!bulkSucceeded) {
+        if (upstream.status === 429 && /daily request quota/i.test(extractJakyMessage(upstream, redactSecrets))) {
+          dailyQuotaTracker.usedToday = DAILY_GLOBAL_LIMIT;
+        }
+        const errInfo = buildFriendlyJakyError(
+          upstream,
+          'Gagal membuat akun Alight Motion VIP baru. Jatah perangkat Anda aman tidak terpotong.'
+        );
+        return res.status(errInfo.httpStatus).json({
+          success: false,
+          code: errInfo.code,
+          authenticated: false,
+          premiumActive: false,
+          message: errInfo.message,
+          authMode: upstream.authMode,
+          limit: buildPublicLimitSnapshot(nowAfterMs, ENDPOINT_COSTS.bulk)
+        });
+      }
+
+      const updatedLimit = recordQuotaUsage('bulk', upstream, nowAfterMs);
+      const lockedRecord = lockDeviceForCycle(identity, nowAfterMs);
+
+      return res.status(200).json({
+        success: true,
+        mode: 'bulk',
+        authenticated: true,
+        premiumActive: true,
+        userData,
+        message: 'Akun Alight Motion 1-Year VIP Pro baru berhasil dibuat dan siap dipakai.',
+        authMode: upstream.authMode,
+        limit: updatedLimit,
+        deviceLocked: true,
+        deviceUnlockAt: lockedRecord.unlockAtIso
+      });
+    } catch (err) {
+      const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
+      return res.status(503).json({
+        success: false,
+        code: 'UPSTREAM_NETWORK_ERROR',
+        message: `Gagal membuat akun VIP instan (${netCause}). Jatah perangkat Anda tidak terpotong.`
       });
     }
   }
 
   return res.status(400).json({
     success: false,
-    message: 'Aksi endpoint tidak dikenali. Gunakan action=limit, send, atau verif.'
+    message: 'Aksi endpoint tidak dikenali. Gunakan action=limit, send, verify, atau bulk.'
   });
 }

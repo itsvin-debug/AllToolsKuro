@@ -1,7 +1,9 @@
 import { getApiBaseUrl } from '../../shared/config/apiConfig';
 
 export const AM_DEVICE_ID_KEY = 'kuro_am_premium_device_id_v1';
-export const AM_ACTIVATION_RECORD_KEY = 'kuro_am_premium_activation_v1';
+export const AM_ACTIVATION_RECORD_KEY = 'kuro_am_premium_activation_v2';
+
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 
 const ALLOWED_MAGIC_LINK_DOMAINS = [
   'alight-creative.firebaseapp.com',
@@ -18,9 +20,10 @@ export function getOrCreateAmDeviceId() {
     if (existing && /^[a-zA-Z0-9_-]{8,96}$/.test(existing)) {
       return existing;
     }
-    const generated = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? `am-${crypto.randomUUID()}`
-      : `am-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `am-${crypto.randomUUID()}`
+        : `am-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
     window.localStorage.setItem(AM_DEVICE_ID_KEY, generated);
     return generated;
   } catch {
@@ -96,7 +99,7 @@ export function validateMagicLinkDetails(value) {
       valid: false,
       clean,
       reason: 'MISSING_TOKEN',
-      message: 'Link belum lengkap: pastikan URL mengandung token autentikasi (oobCode= atau link=), bukan link beranda kosong.'
+      message: 'Link belum lengkap: pastikan URL mengandung token autentikasi (oobCode= atau link=), bukan halaman beranda kosong.'
     };
   }
   return { valid: true, clean, reason: null, message: '' };
@@ -104,6 +107,76 @@ export function validateMagicLinkDetails(value) {
 
 export function isValidAlightMotionMagicLink(value) {
   return validateMagicLinkDetails(value).valid;
+}
+
+export function computeJakartaMidnightResetMs(nowMs = Date.now(), serverResetAtIso = null) {
+  const safeNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const parsedServer = serverResetAtIso ? Date.parse(serverResetAtIso) : NaN;
+  if (Number.isFinite(parsedServer) && parsedServer > safeNow - 1000) {
+    return parsedServer;
+  }
+  const wibDate = new Date(safeNow + WIB_OFFSET_MS);
+  return (
+    Date.UTC(
+      wibDate.getUTCFullYear(),
+      wibDate.getUTCMonth(),
+      wibDate.getUTCDate() + 1,
+      0,
+      0,
+      0,
+      0
+    ) - WIB_OFFSET_MS
+  );
+}
+
+function padTwoDigits(n) {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+export function formatDigitalCountdownParts(msLeft) {
+  const safeMs = Math.max(0, Number(msLeft) || 0);
+  if (safeMs <= 0) {
+    return {
+      hours: '00',
+      minutes: '00',
+      seconds: '00',
+      digital: '00 : 00 : 00',
+      prose: '00 detik lagi'
+    };
+  }
+  const totalSec = Math.ceil(safeMs / 1000);
+  const hours = padTwoDigits(Math.floor(totalSec / 3600));
+  const minutes = padTwoDigits(Math.floor((totalSec % 3600) / 60));
+  const seconds = padTwoDigits(totalSec % 60);
+
+  return {
+    hours,
+    minutes,
+    seconds,
+    digital: `${hours} : ${minutes} : ${seconds}`,
+    prose: `${hours} jam ${minutes} menit ${seconds} detik lagi`
+  };
+}
+
+export function formatResetCountdown(msLeft, { compact = false } = {}) {
+  const parts = formatDigitalCountdownParts(msLeft);
+  return compact ? `${parts.hours}:${parts.minutes}:${parts.seconds}` : parts.prose;
+}
+
+export function formatValidUntilLabel(rawDate) {
+  const text = String(rawDate || '').trim();
+  if (!text) return '1 Tahun (365 Hari)';
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed)) return text;
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      day: '2-digit',
+      month: 'long',
+      year: 'numeric'
+    }).format(new Date(parsed));
+  } catch {
+    return text;
+  }
 }
 
 export function loadStoredAmActivation(currentServerNowMs = Date.now(), activeResetAtIso = null) {
@@ -134,11 +207,12 @@ export function loadStoredAmActivation(currentServerNowMs = Date.now(), activeRe
   }
 }
 
-export function saveStoredAmActivation({ unlockAtIso, userData }) {
+export function saveStoredAmActivation({ unlockAtIso, userData, mode = 'verify' }) {
   if (typeof window === 'undefined' || !window.localStorage) return null;
-  const fallbackUnlock = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const nextMidnightMs = computeJakartaMidnightResetMs(Date.now());
   const payload = {
-    unlockAtIso: unlockAtIso || fallbackUnlock,
+    mode,
+    unlockAtIso: unlockAtIso || new Date(nextMidnightMs).toISOString(),
     activatedAtIso: new Date().toISOString(),
     userData: userData || null
   };
@@ -153,101 +227,6 @@ export function clearStoredAmActivation() {
   try {
     window.localStorage.removeItem(AM_ACTIVATION_RECORD_KEY);
   } catch {}
-}
-
-function padTwoDigits(n) {
-  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
-}
-
-export function formatResetCountdown(msLeft, { compact = false } = {}) {
-  const safeMs = Math.max(0, Number(msLeft) || 0);
-  if (safeMs <= 0) {
-    return compact ? '00:00:00' : '00 detik';
-  }
-  const totalSec = Math.ceil(safeMs / 1000);
-  if (!compact && totalSec < 60) {
-    return `${totalSec} detik lagi`;
-  }
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-
-  if (compact) {
-    return `${padTwoDigits(hours)}:${padTwoDigits(minutes)}:${padTwoDigits(seconds)}`;
-  }
-  return `${padTwoDigits(hours)} jam ${padTwoDigits(minutes)} menit ${padTwoDigits(seconds)} detik`;
-}
-
-export function formatValidUntilLabel(rawDate) {
-  const text = String(rawDate || '').trim();
-  if (!text) return '1 Tahun (365 Hari)';
-  const parsed = Date.parse(text);
-  if (!Number.isFinite(parsed)) return text;
-  try {
-    return new Intl.DateTimeFormat('id-ID', {
-      day: '2-digit',
-      month: 'long',
-      year: 'numeric'
-    }).format(new Date(parsed));
-  } catch {
-    return text;
-  }
-}
-
-const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
-
-/**
- * Hitung jadwal reset harian email Alight Motion/Firebase (15.00 WIB, aman dicoba lagi 15.05 WIB).
- */
-export function getAmEmailResetSchedule(nowMs = Date.now()) {
-  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  const wibDate = new Date(safeNowMs + WIB_OFFSET_MS);
-  const wibHour = wibDate.getUTCHours();
-  const isBeforeReset = wibHour < 15;
-
-  const targetDayOffset = isBeforeReset ? 0 : 1;
-  const targetUtcMs =
-    Date.UTC(
-      wibDate.getUTCFullYear(),
-      wibDate.getUTCMonth(),
-      wibDate.getUTCDate() + targetDayOffset,
-      15,
-      5,
-      0,
-      0
-    ) - WIB_OFFSET_MS;
-
-  const remainingMs = Math.max(0, targetUtcMs - safeNowMs);
-  const totalMinutes = Math.max(1, Math.ceil(remainingMs / 60000));
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-
-  let remainingLabel = `${totalMinutes} menit lagi`;
-  if (hours > 0 && minutes > 0) {
-    remainingLabel = `${hours} jam ${minutes} menit lagi`;
-  } else if (hours > 0) {
-    remainingLabel = `${hours} jam lagi`;
-  }
-
-  return {
-    isBeforeReset,
-    resetHourWib: '15.00 WIB',
-    recommendedRetryWib: '15.05 WIB',
-    whenLabel: isBeforeReset ? 'hari ini mulai pukul 15.05 WIB' : 'besok mulai pukul 15.05 WIB',
-    shortTarget: isBeforeReset ? 'Hari Ini, 15.05 WIB' : 'Besok, 15.05 WIB',
-    remainingMs,
-    remainingLabel,
-    targetRetryIso: new Date(targetUtcMs).toISOString()
-  };
-}
-
-export function isAmEmailQuotaError(err) {
-  if (!err) return false;
-  const code = String(err.data?.code || '').trim();
-  if (code === 'AM_EMAIL_QUOTA_EXCEEDED') return true;
-  if (code) return false;
-  const text = `${err.message || ''} ${err.data?.message || ''}`.toLowerCase();
-  return /quota[_\s-]*exceeded|batas\s+kuota\s+harian|mencapai\s+batas\s+harian|reset\s+pukul\s+15\.00/.test(text);
 }
 
 function buildAmEndpointUrl(query = '') {
@@ -315,7 +294,7 @@ export async function verifyAmMagicLink({ gmail, link, deviceId }) {
       ...(deviceId ? { 'X-Device-Id': deviceId } : {})
     },
     body: JSON.stringify({
-      action: 'verif',
+      action: 'verify',
       gmail: normalizeGmailInput(gmail),
       link: sanitizeMagicLinkInput(link),
       deviceId
@@ -324,6 +303,29 @@ export async function verifyAmMagicLink({ gmail, link, deviceId }) {
   const data = await parseJsonSafe(response);
   if (!response.ok || !data?.success || !data?.premiumActive) {
     const err = new Error(data?.message || 'Verifikasi Magic Link gagal mengaktifkan status VIP.');
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+export async function generateInstantAmAccount({ deviceId }) {
+  const response = await fetch(buildAmEndpointUrl(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      ...(deviceId ? { 'X-Device-Id': deviceId } : {})
+    },
+    body: JSON.stringify({
+      action: 'bulk',
+      deviceId
+    })
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok || !data?.success || !data?.premiumActive) {
+    const err = new Error(data?.message || 'Gagal membuat akun AM 1-Year VIP Pro baru.');
     err.status = response.status;
     err.data = data;
     throw err;
