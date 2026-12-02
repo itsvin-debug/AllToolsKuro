@@ -28,7 +28,8 @@ import {
   ShieldAlert,
   ChevronDown,
   ChevronUp,
-  HelpCircle
+  HelpCircle,
+  AudioWaveform
 } from 'lucide-react';
 import CosmicBackButton from '../../shared/components/CosmicBackButton';
 import { copyTextToClipboard } from '../../shared/utils/clipboard';
@@ -62,6 +63,7 @@ import {
 } from './textDirectionEngine.js';
 import { analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
 import { verifySoundMatchesLyrics } from './audioLyricVerifier.js';
+import { transcribeSoundToLyrics } from './audioTranscriber.js';
 import { bakeCameraTrajectory } from './cameraRig.js';
 import { CINEMA_CODE_STYLES, renderSceneFrame } from './sceneRenderers.js';
 import { ASPECT_RATIO_PRESETS, exportKineticVideo1080p } from './videoExporter.js';
@@ -158,6 +160,19 @@ export function LyricMotionView({ onBack, onShowToast }) {
     badgeTitle: 'Mode Visual Sunyi (Tanpa Audio)',
     details: 'Unggah audio MP3/WAV/M4A untuk verifikasi vokal & sinkronisasi otomatis.',
     vocalSegments: []
+  });
+
+  // Mode 2: Sound Saja (Auto-Deteksi Lirik AI) state
+  const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
+  const [autoMaxClipSec, setAutoMaxClipSec] = useState(35);
+  const [autoTranscribeStatus, setAutoTranscribeStatus] = useState({
+    state: 'idle', // 'idle' | 'running' | 'done'
+    stageText: '',
+    ok: true,
+    mode: '',
+    notice: '',
+    detectedLanguage: 'auto',
+    lineCount: 0
   });
 
   // Playback & UI refs
@@ -628,6 +643,74 @@ export function LyricMotionView({ onBack, onShowToast }) {
     notify('Lirik & Terminal Outro diubah menjadi Schema Kode JSON!', 'success');
   };
 
+  const handleAutoTranscribeAudio = async () => {
+    if (!audioBuffer) {
+      notify('Unggah file audio lagu dulu di tombol Audio atau Stage Preview.', 'error');
+      return;
+    }
+    setIsPlaying(false);
+    setAutoTranscribeStatus({
+      state: 'running',
+      stageText: 'Memulai analisis pita vokal 300-3400Hz...',
+      ok: true,
+      mode: '',
+      notice: '',
+      detectedLanguage: autoLanguageHint,
+      lineCount: 0
+    });
+
+    try {
+      const result = await transcribeSoundToLyrics({
+        audioBuffer,
+        startOffsetSec,
+        maxClipSec: autoMaxClipSec,
+        languageHint: autoLanguageHint,
+        endpoint: '/api/chat',
+        onStage: (msg) => {
+          setAutoTranscribeStatus((prev) => ({ ...prev, stageText: msg }));
+        }
+      });
+
+      if (!result.ok) {
+        setAutoTranscribeStatus({
+          state: 'done',
+          stageText: '',
+          ok: false,
+          mode: result.mode,
+          notice: result.message || 'Audio tidak memiliki vokal jelas untuk ditranskrip.',
+          detectedLanguage: autoLanguageHint,
+          lineCount: 0
+        });
+        notify(result.message || 'Gagal mendeteksi vokal pada audio.', 'error');
+        return;
+      }
+
+      setLyricsText(result.lrcText);
+      setTapCursor(0);
+      setAutoTranscribeStatus({
+        state: 'done',
+        stageText: '',
+        ok: true,
+        mode: result.mode,
+        notice: result.notice || 'Transkripsi vokal & timestamp .LRC selesai.',
+        detectedLanguage: result.detectedLanguage || autoLanguageHint,
+        lineCount: result.lines.length
+      });
+      notify(result.notice || `Berhasil memetakan ${result.lines.length} baris lirik dari audio!`, 'success');
+    } catch (err) {
+      setAutoTranscribeStatus({
+        state: 'done',
+        stageText: '',
+        ok: false,
+        mode: 'error',
+        notice: err?.message || 'Gagal menjalankan Auto-Deteksi Lirik.',
+        detectedLanguage: autoLanguageHint,
+        lineCount: 0
+      });
+      notify(err?.message || 'Gagal menjalankan Auto-Deteksi Lirik.', 'error');
+    }
+  };
+
   const handleCopyAiPrompt = async () => {
     const prompt = buildAiPromptWithSkill({
       songTitle: songTitle.trim() || 'Heart',
@@ -669,7 +752,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
   };
 
   const handleGenerateVideo1080p = async () => {
-    if (audioBuffer && !audioVerification.verified) {
+    if (inputMode === 'lyrics' && audioBuffer && !audioVerification.verified) {
       notify(`Generasi dibatalkan: ${audioVerification.details}`, 'error');
       return;
     }
@@ -743,7 +826,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (isPlaying) startLiveAudioFrom(next);
   };
 
-  const isAudioRejected = Boolean(audioBuffer && audioVerification.status === 'rejected');
+  const isAudioRejected = Boolean(inputMode === 'lyrics' && audioBuffer && audioVerification.status === 'rejected');
 
   return (
     <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-32 space-y-5">
@@ -848,40 +931,198 @@ export function LyricMotionView({ onBack, onShowToast }) {
           {/* Card 1: Dual Mode Lyrics & Code Editor */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
             <OptionFieldHeader
-              title="1. Sumber Lirik & Program Kode"
-              summary="Pilih menulis lirik biasa/.LRC yang otomatis jadi kode puitis, atau sunting JSON/Custom JS secara langsung."
-              detail="Anda juga bisa menyisipkan arahan khusus per baris di depan lirik, contoh: [zoom:1.5, glitch, color:#38bdf8] kalimat lirik."
+              title="1. Sumber Input (Pilih 1 dari 3 Jalur)"
+              summary="Pilih Mode 1 (Lirik + Sound), Mode 2 (Sound Saja - Auto-Deteksi Lirik AI), atau Mode 3 (Kode Langsung JSON/JS)."
+              detail="Mode 2 cocok jika Anda hanya punya file lagu tanpa teks lirik: sistem memetakan frasa vokal 300-3400Hz & mengekstrak lirik ke timestamp .LRC otomatis."
             />
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setInputMode('lyrics')}
-                className={`min-h-[44px] px-3 py-2.5 rounded-xl border-2 border-black text-xs sm:text-sm font-black flex items-center justify-center gap-2 transition-all ${
+                className={`min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
                   inputMode === 'lyrics'
                     ? 'bg-[#050507] text-[#ff7a18] shadow-[3px_3px_0px_#000]'
                     : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
                 }`}
               >
                 <Music2 className="w-4 h-4 shrink-0" />
-                <span>Lirik Lagu / .LRC</span>
+                <span>1. Lirik + Sound</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInputMode('auto-sound')}
+                className={`min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
+                  inputMode === 'auto-sound'
+                    ? 'bg-[#050507] text-emerald-400 shadow-[3px_3px_0px_#000]'
+                    : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
+                }`}
+              >
+                <AudioWaveform className="w-4 h-4 shrink-0" />
+                <span>2. Sound Saja (Auto AI)</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setInputMode('code')}
-                className={`min-h-[44px] px-3 py-2.5 rounded-xl border-2 border-black text-xs sm:text-sm font-black flex items-center justify-center gap-2 transition-all ${
+                className={`min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
                   inputMode === 'code'
                     ? 'bg-[#050507] text-[#38bdf8] shadow-[3px_3px_0px_#000]'
                     : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
                 }`}
               >
                 <FileCode2 className="w-4 h-4 shrink-0" />
-                <span>Kode Langsung (JSON / JS)</span>
+                <span>3. Kode Langsung</span>
               </button>
             </div>
 
-            {inputMode === 'lyrics' ? (
+            {inputMode === 'auto-sound' ? (
+              <div className="space-y-3 p-3.5 bg-slate-50 border-2 border-black rounded-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-400 text-black border border-black rounded-md text-[11px] font-black uppercase">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Auto-Deteksi Lirik dari Sound
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-700">
+                    {audioFileName ? `Audio aktif: ${audioFileName}` : 'Belum ada audio diunggah'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
+                      Bahasa Vokal
+                    </label>
+                    <select
+                      value={autoLanguageHint}
+                      onChange={(e) => setAutoLanguageHint(e.target.value)}
+                      className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      <option value="auto">Auto-Deteksi (ID / EN / Mix)</option>
+                      <option value="id">Bahasa Indonesia</option>
+                      <option value="en">English</option>
+                      <option value="ja">Japanese</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
+                      Bahasa Kode Video
+                    </label>
+                    <select
+                      value={codeLanguage}
+                      onChange={(e) => setCodeLanguage(e.target.value)}
+                      className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      {SUPPORTED_CODE_LANGUAGES.map((lang) => (
+                        <option key={lang.id} value={lang.id}>{lang.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
+                      Durasi Klip Transkrip
+                    </label>
+                    <select
+                      value={autoMaxClipSec}
+                      onChange={(e) => setAutoMaxClipSec(Number(e.target.value))}
+                      className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      <option value={20}>20 Detik Pertama (Cepat)</option>
+                      <option value={35}>35 Detik (Disarankan)</option>
+                      <option value={45}>45 Detik (Maksimal)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isDecodingAudio}
+                    onClick={() => audioInputRef.current?.click()}
+                    className="min-h-[44px] px-3.5 py-2 bg-white hover:bg-slate-100 border-2 border-black rounded-xl text-xs font-black text-slate-900 inline-flex items-center gap-2"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span>{audioFileName ? 'Ganti File Lagu' : 'Unggah File Lagu (.MP3/.WAV/.M4A)'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={autoTranscribeStatus.state === 'running' || !audioBuffer}
+                    onClick={handleAutoTranscribeAudio}
+                    className={`min-h-[44px] flex-1 px-4 py-2 border-2 border-black rounded-xl text-xs font-black inline-flex items-center justify-center gap-2 transition-all ${
+                      !audioBuffer || autoTranscribeStatus.state === 'running'
+                        ? 'bg-slate-200 text-slate-600 cursor-not-allowed'
+                        : 'bg-[#050507] text-emerald-400 hover:bg-slate-900 shadow-[3px_3px_0px_#000]'
+                    }`}
+                  >
+                    <AudioWaveform className="w-4 h-4" />
+                    <span>
+                      {autoTranscribeStatus.state === 'running'
+                        ? 'Sedang Memindai Vokal...'
+                        : 'Deteksi Lirik Otomatis dari Sound'}
+                    </span>
+                  </button>
+                </div>
+
+                {autoTranscribeStatus.state === 'running' && (
+                  <div className="p-2.5 bg-amber-50 border-2 border-black rounded-lg text-xs font-bold text-slate-900">
+                    {autoTranscribeStatus.stageText}
+                  </div>
+                )}
+
+                {autoTranscribeStatus.state === 'done' && (
+                  <div
+                    className={`p-3 rounded-xl border-2 border-black text-xs font-medium space-y-1 ${
+                      autoTranscribeStatus.ok ? 'bg-emerald-50 text-emerald-950' : 'bg-red-50 text-red-950'
+                    }`}
+                  >
+                    <div className="font-black">
+                      {autoTranscribeStatus.mode === 'gemini-multimodal'
+                        ? 'Transkrip AI Multimodal Berhasil'
+                        : autoTranscribeStatus.ok
+                          ? 'Penyelarasan Frasa Vokal Lokal Siap'
+                          : 'Audio Tidak Mengandung Vokal Jelas'}
+                    </div>
+                    <p>{autoTranscribeStatus.notice}</p>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-black uppercase text-slate-800">
+                      Hasil Lirik .LRC Otomatis (Bisa Disunting Langsung)
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setInputMode('lyrics')}
+                        className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-black rounded-md text-[11px] font-black text-slate-900"
+                      >
+                        Sunting di Mode 1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleConvertToCodeMode}
+                        className="px-2.5 py-1 bg-[#E0F2FE] hover:bg-[#BAE6FD] border border-black rounded-md text-[11px] font-black text-slate-900"
+                      >
+                        Ubah ke Kode JSON
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    value={lyricsText}
+                    onChange={(e) => setLyricsText(e.target.value)}
+                    rows={6}
+                    spellCheck={false}
+                    placeholder="Hasil lirik ber-timestamp [mm:ss.xx] otomatis muncul di sini setelah menekan Deteksi Lirik..."
+                    className="w-full p-3 bg-white border-2 border-black rounded-xl font-mono text-xs text-slate-900 leading-relaxed"
+                  />
+                </div>
+              </div>
+            ) : inputMode === 'lyrics' ? (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
@@ -1357,8 +1598,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </div>
             </div>
 
-            {/* Sound <-> Lyrics Verification Status Card */}
-            {audioBuffer && (
+            {/* Sound <-> Lyrics Verification Status Card (Mode 1) */}
+            {audioBuffer && inputMode === 'lyrics' && (
               <div
                 className={`p-3 rounded-xl border-2 border-black text-xs space-y-1.5 ${
                   audioVerification.verified

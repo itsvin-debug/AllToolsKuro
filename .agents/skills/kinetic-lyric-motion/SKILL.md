@@ -36,9 +36,10 @@ Kamera virtual `(camX, camY, camZoom)` disimulasikan deterministik pada `120 Hz`
 - **Text Direction (`textDirectionEngine.js`):** Parser kata kunci bebas (Indonesia & Inggris) + tag inline per baris (`[zoom:1.5, glitch, color:#38bdf8]`) memetakan maksud pengguna ke parameter kamera, ketikan, kursor, transisi, font, dan outro tanpa menyentuh backend.
 - **Video Reference Gatekeeper (`videoRefAnalyzer.js`):** Menilai 18-24 frame via 4 metrik CV (`backgroundUniformity >= 0.45`, `horizontalTextBandScore >= 0.30`, `paletteDisciplineScore`, `motionCoherenceScore`, skor akhir `>= 62%`). Video vlog/alam/non-kode ditolak tegas sebelum ekstraksi palet & ritme DNA.
 
-## 5. Audio Metadata, Vocal Bandpass VAD & Alignment (`audioLyricVerifier.js`)
-- Membaca header biner `ID3v2` (`TIT2`, `TPE1`) / atom `MP4` (`©nam`, `©ART`) untuk mencegah salah lagu.
+## 5. Audio Metadata, Vocal Bandpass VAD & Auto-Lirik AI (`audioLyricVerifier.js` & `audioTranscriber.js`)
+- Membaca header biner `ID3v2` (`TIT2`, `TPE1`) / atom `MP4` (`©nam`, `©ART`) untuk mencegah salah lagu pada Mode 1.
 - Analisis Voice Activity Detection pada pita suara manusia `300 - 3400 Hz` mengekstrak `vocalSegments` nyata, menolak audio bisu/tanpa vokal (`coverage < 12%`) atau kepadatan suku kata mustahil (`< 0.45` atau `> 11.5` suku kata/detik), dan memetakan jadwal pengetikan baris kode tepat di momen masuknya vokal (`alignCuesWithVocalSegments`).
+- **Mode 2 (Sound Saja - Auto-Lirik AI):** Meresampling potongan audio menjadi WAV mono `12 kHz` Base64 dan memanggil sub-action `transcribeLyricAudio` pada `/api/chat` (berbasis `GEMINI_API_KEY` / `AI_GEMINIKURO_KEY`), lalu menyempurnakan timestamp AI ke segmen vokal lokal (`refineTranscribedLinesWithVad`) serta fallback mulus ke frasa vokal lokal jika API key tidak terpasang.
 
 ## 6. Stopword-Free Poetic Code & 1080p Export
 - Pembangkit identifier `lyricToCodeCompiler.js` menyaring seluruh keyword bahasa kode serta stopword Inggris & Indonesia agar modul `import` dan fungsi selalu puitis (nol `if_val`).

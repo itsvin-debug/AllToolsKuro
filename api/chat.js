@@ -162,6 +162,239 @@ function buildDynamicOverviewReply() {
   );
 }
 
+function resolveCleanGeminiKey() {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.AI_GEMINIKURO_KEY
+  ];
+  for (const val of candidates) {
+    if (!val) continue;
+    const clean = String(val).replace(/[\s\r\n\u200B-\u200D\uFEFF"'`]/g, '').trim();
+    if (clean.length > 10) return clean;
+  }
+  return '';
+}
+
+function safeParseGeminiJson(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const braceMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (braceMatch) {
+      try {
+        return JSON.parse(braceMatch[0]);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function handleTranscribeLyricAudioAction(rawBody, res) {
+  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
+  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
+    ? rawBody.mimeType.trim()
+    : 'audio/wav';
+  const durationSec = Math.max(1, Math.min(90, Number(rawBody.durationSec) || 30));
+  const offsetSec = Math.max(0, Number(rawBody.offsetSec) || 0);
+  const languageHint = typeof rawBody.languageHint === 'string' ? rawBody.languageHint.trim() : 'auto';
+
+  if (!audioBase64 || audioBase64.length < 120) {
+    return res.status(400).json({
+      success: false,
+      reasonCode: 'MISSING_AUDIO_DATA',
+      message: 'Payload audioBase64 kosong atau terlalu pendek.'
+    });
+  }
+
+  if (audioBase64.length > 6_000_000) {
+    return res.status(413).json({
+      success: false,
+      reasonCode: 'AUDIO_PAYLOAD_TOO_LARGE',
+      message: 'Potongan audio terlalu besar (maksimal ~4.2 MB / 45 detik mono WAV).'
+    });
+  }
+
+  const apiKey = resolveCleanGeminiKey();
+  if (!apiKey) {
+    return res.status(200).json({
+      success: false,
+      fallbackRequired: true,
+      reasonCode: 'AI_KEY_MISSING',
+      message: 'Environment API key Gemini (AI_GEMINIKURO_KEY / GEMINI_API_KEY) belum diatur di server.'
+    });
+  }
+
+  const langInstruction = languageHint && languageHint !== 'auto'
+    ? `Bahasa vokal kemungkinan besar "${languageHint}".`
+    : 'Deteksi bahasa vokal secara otomatis (bisa Bahasa Indonesia, Inggris, Jepang, atau campuran).';
+
+  const prompt = [
+    'Transkripsikan lirik lagu yang dinyanyikan dalam klip audio ini dengan sangat akurat.',
+    langInstruction,
+    `Klip berdurasi ${durationSec.toFixed(1)} detik dimulai dari offset 0 detik lokal.`,
+    'Kembalikan HANYA JSON valid dengan struktur persis berikut:',
+    '{"detectedLanguage":"id|en|ja|mixed","hasVocals":true,"confidence":0.92,"lines":[{"start":0.4,"end":3.2,"text":"baris lirik yang terdengar"}]}',
+    'Aturan penting:',
+    '1. Gunakan waktu "start" dan "end" relatif terhadap awal klip ini (0.0 sampai ' + durationSec.toFixed(1) + ').',
+    '2. Pecah baris mengikuti frasa napas/bait alami penyanyi (2 sampai 9 kata per baris).',
+    '3. Jika bagian tertentu murni instrumental tanpa vokal, jangan karang lirik palsu; cukup lewati jeda itu.',
+    '4. Jika seluruh audio murni instrumental/bisu tanpa suara bernyanyi, set "hasVocals": false dan "lines": [].'
+  ].join('\n');
+
+  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+  const upstreamRes = await fetch(geminiUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inline_data: {
+                mime_type: mimeType,
+                data: audioBase64
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig: {
+        temperature: 0.15,
+        responseMimeType: 'application/json'
+      }
+    })
+  });
+
+  const payload = await upstreamRes.json().catch(() => null);
+  if (!upstreamRes.ok) {
+    const upMsg = payload?.error?.message || `HTTP ${upstreamRes.status}`;
+    return res.status(200).json({
+      success: false,
+      fallbackRequired: true,
+      reasonCode: 'GEMINI_UPSTREAM_ERROR',
+      message: `Layanan AI transkrip merespons kendala (${upMsg}).`
+    });
+  }
+
+  const candidateText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const parsed = safeParseGeminiJson(candidateText);
+  if (!parsed || !Array.isArray(parsed.lines)) {
+    return res.status(200).json({
+      success: false,
+      fallbackRequired: true,
+      reasonCode: 'INVALID_AI_FORMAT',
+      message: 'Format respons AI transkrip tidak valid. Memakai penyelarasan vokal lokal.'
+    });
+  }
+
+  const normalizedLines = parsed.lines
+    .filter((item) => item && typeof item.text === 'string' && item.text.trim())
+    .map((item) => {
+      const s = Math.max(0, Math.min(durationSec - 0.3, Number(item.start) || 0));
+      const e = Math.max(s + 0.5, Math.min(durationSec, Number(item.end) || (s + 2.8)));
+      return {
+        start: Number(s.toFixed(2)),
+        end: Number(e.toFixed(2)),
+        text: item.text.trim()
+      };
+    });
+
+  return res.status(200).json({
+    success: true,
+    mode: 'gemini-multimodal',
+    offsetSec,
+    durationSec,
+    hasVocals: parsed.hasVocals !== false && normalizedLines.length > 0,
+    detectedLanguage: String(parsed.detectedLanguage || languageHint || 'auto'),
+    confidence: Number(parsed.confidence ?? 0.9),
+    lines: normalizedLines
+  });
+}
+
+async function handleVerifyAudioLyricsAction(rawBody, res) {
+  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
+  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
+    ? rawBody.mimeType.trim()
+    : 'audio/wav';
+  const expectedLyrics = typeof rawBody.lyricsText === 'string' ? rawBody.lyricsText.trim().slice(0, 1200) : '';
+
+  const apiKey = resolveCleanGeminiKey();
+  if (!apiKey || !audioBase64) {
+    return res.status(200).json({
+      success: false,
+      skipped: true,
+      reasonCode: !apiKey ? 'AI_KEY_MISSING' : 'MISSING_AUDIO_DATA'
+    });
+  }
+
+  const prompt = [
+    'Dengarkan klip audio lagu ini lalu cocokkan apakah vokal yang terdengar sesuai dengan potongan lirik berikut:',
+    expectedLyrics,
+    'Kembalikan HANYA JSON valid: {"transcriptSnippet":"kata-kata terdengar","hasVocals":true,"matchConfidence":0.85,"isMatch":true,"summary":"alasan singkat"}'
+  ].join('\n');
+
+  try {
+    const upstreamRes = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: prompt },
+                { inline_data: { mime_type: mimeType, data: audioBase64 } }
+              ]
+            }
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json'
+          }
+        })
+      }
+    );
+
+    const payload = await upstreamRes.json().catch(() => null);
+    if (!upstreamRes.ok) {
+      return res.status(200).json({ success: false, skipped: true, reasonCode: `HTTP_${upstreamRes.status}` });
+    }
+    const parsed = safeParseGeminiJson(payload?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+    if (!parsed) {
+      return res.status(200).json({ success: false, skipped: true, reasonCode: 'PARSE_FAIL' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      hasVocals: parsed.hasVocals !== false,
+      transcriptSnippet: String(parsed.transcriptSnippet || '').trim(),
+      matchConfidence: Number(parsed.matchConfidence ?? 0.5),
+      isMatch: Boolean(parsed.isMatch),
+      summary: String(parsed.summary || '').trim()
+    });
+  } catch {
+    return res.status(200).json({ success: false, skipped: true, reasonCode: 'FETCH_ERROR' });
+  }
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -187,6 +420,14 @@ export default async function handler(req, res) {
       } catch {
         rawBody = {};
       }
+    }
+
+    const action = rawBody && typeof rawBody === 'object' ? rawBody.action : null;
+    if (action === 'transcribeLyricAudio') {
+      return await handleTranscribeLyricAudioAction(rawBody, res);
+    }
+    if (action === 'verifyAudioLyrics') {
+      return await handleVerifyAudioLyricsAction(rawBody, res);
     }
 
     const message = (rawBody && typeof rawBody === 'object' && typeof rawBody.message === 'string')

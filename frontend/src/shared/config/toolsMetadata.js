@@ -289,8 +289,8 @@ export const TOOLS_CATALOG_DATA = [
     "defaultDesc": "Film kode sinematik 1080p 60FPS dari lirik/.LRC + Arahan Teks, Ekstrak Gaya Video Referensi, Verifikasi Vokal, & Kontrol Pro.",
     "defaultTag": "CODE FILM 1080P",
     "staticTag": true,
-    "botSummary": "Studio film kode lirik sinematik 1080p 60FPS dengan 6 gaya IDE bebas slop, pembuat gaya otomatis dari arahan teks bebas, ekstraktor palet & tempo dari video referensi (dengan filter anti-video-non-kode), verifikasi kecocokan sound+lirik via metadata ID3 & deteksi vokal 300-3400Hz, serta panel kustomisasi pro lengkap.",
-    "howToUse": "Masukkan judul, artis, bahasa kode, dan lirik/.LRC, unggah sound opsional untuk auto-verifikasi & sinkron vokal, atur arahan gerak via Teks atau Video Referensi dan Panel Pro, tinjau Live Stage atau Fullscreen, lalu klik Generate Video HD 1080p.",
+    "botSummary": "Studio film kode lirik sinematik 1080p 60FPS dengan 3 mode input (1. Lirik + Sound, 2. Sound Saja dengan Auto-Deteksi Lirik AI, 3. Kode Langsung JSON/JS), 6 gaya IDE bebas slop, arahan editan teks, ekstraktor gaya video referensi, verifikasi vokal 300-3400Hz, dan Studio Pro Controls.",
+    "howToUse": "Pilih Mode 1 untuk menulis lirik/.LRC, Mode 2 Sound Saja untuk mendeteksi lirik & timestamp .LRC otomatis dari file lagu, atau Mode 3 untuk menyunting JSON/Custom JS; atur gaya/arahan opsional, tinjau di Stage, lalu klik Generate Video HD 1080p.",
     "keywords": [
       "lyric motion", "kinetic typography", "video lirik", "lrc", "motion graphic", "kode lirik", "1080p", "bpm sync", "custom js", "choreography"
     ]
