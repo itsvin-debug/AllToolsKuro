@@ -229,7 +229,7 @@ export async function autoDetectLyricsFromAudio({
   targetWindowSec = 45,
   languageHint = 'auto',
   engineMode = 'unlimited-local', // 'unlimited-local' | 'auto-hybrid'
-  modelQuality = 'fast', // 'fast' | 'accurate'
+  modelQuality = 'accurate', // 'fast' | 'accurate'
   trackTitle = '',
   trackArtist = '',
   endpoint = '/api/chat',
@@ -338,15 +338,19 @@ export async function autoDetectLyricsFromAudio({
   });
 
   if (!localRes || !localRes.ok || !Array.isArray(localRes.lines) || localRes.lines.length === 0) {
+    const isSilent = localRes?.code === 'SILENT_DIGITAL_AUDIO';
     return {
       ok: false,
       status: 'no_vocals',
       code: localRes?.code || 'NO_VOCAL_DETECTED',
-      message: `Tidak terdeteksi vokal nyanyian jelas pada rentang ${formatSecToMMSS(safeOffset)} (${effectiveDuration.toFixed(1)}s). Coba pilih akurasi "Whisper Base" atau geser Start Offset ke bagian lagu yang bervokal.`,
+      message: isSilent
+        ? `Audio pada rentang ${formatSecToMMSS(safeOffset)} (${effectiveDuration.toFixed(1)}s) benar-benar hening (digital silence). Geser Start Offset ke bagian lagu yang berbunyi.`
+        : `Whisper belum menangkap kata nyanyian jelas pada rentang ${formatSecToMMSS(safeOffset)} (${effectiveDuration.toFixed(1)}s). Coba geser Start Offset ke bagian vokal utama atau gunakan Cari Lirik Resmi (LRCLIB).`,
       providerErrors: [],
       effectiveDurationSec: effectiveDuration,
       lines: [],
-      lrcText: ''
+      lrcText: '',
+      diagnostics: localRes?.diagnostics || null
     };
   }
 
@@ -370,6 +374,7 @@ export async function autoDetectLyricsFromAudio({
     effectiveDurationSec: effectiveDuration,
     lineCount: normalized.length,
     lines: normalized,
-    lrcText: formatTranscribedLinesToLrc(normalized)
+    lrcText: formatTranscribedLinesToLrc(normalized),
+    diagnostics: localRes.diagnostics || null
   };
 }

@@ -11,10 +11,10 @@ export {
   formatTranscribedLinesToLrc,
   autoDetectLyricsFromAudio
 } from './audioAutoTranscribe.js';
-export { extractVocalClarityFloat32 } from './vocalPreprocessor.js';
-export { postProcessWhisperChunks } from './whisperPostProcessor.js';
+export { extractRaw16kMonoFloat32, buildVocalBoosted16kFloat32, extractVocalClarityFloat32 } from './vocalPreprocessor.js';
+export { cleanSungText, postProcessWhisperResult, postProcessWhisperChunks } from './whisperPostProcessor.js';
 export { WHISPER_MODEL_IDS, runLocalWhisperTranscription } from './localWhisperClient.js';
-export { searchSyncedLyricsLrcLib } from './lrclibLookup.js';
+export { searchSyncedLyricsLrcLib, searchMultipleLrcLibCandidates } from './lrclibLookup.js';
 export { bakeCameraTrajectory, sampleCameraAtTime, stepSpringScalar } from './cameraRig.js';
 export { CINEMA_CODE_STYLES, MOTION_PRESETS, computeSafeCodeBounds, wrapTokensToVisualRows, renderSceneFrame } from './sceneRenderers.js';
 export { ASPECT_RATIO_PRESETS, EXPORT_CONFIG, exportKineticVideo1080p } from './videoExporter.js';

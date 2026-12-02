@@ -65,7 +65,7 @@ import {
 import { analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
 import { verifySoundMatchesLyrics, extractAudioMetadata } from './audioLyricVerifier.js';
 import { autoDetectLyricsFromAudio, formatTranscribedLinesToLrc } from './audioAutoTranscribe.js';
-import { searchSyncedLyricsLrcLib } from './lrclibLookup.js';
+import { searchSyncedLyricsLrcLib, searchMultipleLrcLibCandidates } from './lrclibLookup.js';
 import { bakeCameraTrajectory } from './cameraRig.js';
 import { CINEMA_CODE_STYLES, renderSceneFrame } from './sceneRenderers.js';
 import { ASPECT_RATIO_PRESETS, exportKineticVideo1080p } from './videoExporter.js';
@@ -101,25 +101,25 @@ const OUTRO_STYLE_OPTIONS = [
 
 const SOUND_ENGINE_OPTIONS = [
   {
-    id: 'local-fast',
-    label: 'Cepat & Ringan (Whisper Tiny ~40MB)',
-    desc: 'Unduh 1x lalu tersimpan permanen di browser. Cocok untuk semua HP.',
-    engineMode: 'unlimited-local',
-    modelQuality: 'fast'
-  },
-  {
     id: 'local-accurate',
-    label: 'Akurasi Musik Tinggi (Whisper Base ~75MB)',
-    desc: 'Lebih tajam menangkap vokal lagu dengan instrumen keras.',
+    label: 'Akurasi Musik Tinggi (Whisper Base ~75MB - Direkomendasikan)',
+    desc: 'Encoder fp32 presisi tinggi untuk menangkap vokal lagu di tengah instrumen keras. Gratis & tersimpan di cache browser.',
     engineMode: 'unlimited-local',
     modelQuality: 'accurate'
   },
   {
+    id: 'local-fast',
+    label: 'Cepat & Ringan (Whisper Tiny ~40MB)',
+    desc: 'Unduh 1x lalu tersimpan permanen di browser. Cocok untuk perangkat RAM terbatas.',
+    engineMode: 'unlimited-local',
+    modelQuality: 'fast'
+  },
+  {
     id: 'auto-hybrid',
     label: 'Auto Hybrid (Cloud -> Lokal Unlimited)',
-    desc: 'Coba server cepat dulu; jika tanpa key/limit langsung otomatis pakai AI lokal.',
+    desc: 'Coba server cepat dulu; jika tanpa key/limit langsung otomatis beralih ke Whisper Base lokal.',
     engineMode: 'auto-hybrid',
-    modelQuality: 'fast'
+    modelQuality: 'accurate'
   }
 ];
 
@@ -136,9 +136,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
   // Mode 2 isolated state (Sound Saja - Unlimited Local Whisper / Hybrid)
   const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
   const [autoMaxClipSec, setAutoMaxClipSec] = useState(28);
-  const [soundEngineChoice, setSoundEngineChoice] = useState('local-fast');
+  const [soundEngineChoice, setSoundEngineChoice] = useState('local-accurate');
   const [lrclibQueryTitle, setLrclibQueryTitle] = useState('');
   const [lrclibSearching, setLrclibSearching] = useState(false);
+  const [lrclibCandidates, setLrclibCandidates] = useState([]);
+  const [lrclibCandidateReason, setLrclibCandidateReason] = useState('');
+  const [showTechDiagnostics, setShowTechDiagnostics] = useState(false);
   const [detectedLyricsLines, setDetectedLyricsLines] = useState([]);
   const [detectedLrcText, setDetectedLrcText] = useState('');
   const [transcribeStatus, setTranscribeStatus] = useState('idle'); // 'idle' | 'loading' | 'success' | 'no_vocals' | 'error'
@@ -152,7 +155,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
     effectiveDurationSec: 0,
     errorCode: '',
     errorMessage: '',
-    providerErrors: []
+    providerErrors: [],
+    diagnostics: null
   });
 
   // Mode 3 isolated state
@@ -379,7 +383,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
           effectiveDurationSec: result.effectiveDurationSec || 0,
           errorCode: result.code || 'TRANSCRIBE_FAILED',
           errorMessage: result.message || 'Gagal mendeteksi lirik audio.',
-          providerErrors: result.providerErrors || []
+          providerErrors: result.providerErrors || [],
+          diagnostics: result.diagnostics || null
         });
         notify(result.message || 'Transkripsi lirik gagal.', 'error');
         return;
@@ -397,7 +402,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
         effectiveDurationSec: result.effectiveDurationSec,
         errorCode: '',
         errorMessage: '',
-        providerErrors: []
+        providerErrors: [],
+        diagnostics: result.diagnostics || null
       });
       currentTimeRef.current = 0;
       setCurrentTime(0);
@@ -415,11 +421,71 @@ export function LyricMotionView({ onBack, onShowToast }) {
         effectiveDurationSec: soundOnlyWindowSec,
         errorCode: 'NETWORK_ERROR',
         errorMessage: err?.message || 'Gagal menghubungi layanan transkripsi AI.',
-        providerErrors: [err?.message || 'Koneksi terputus']
+        providerErrors: [err?.message || 'Koneksi terputus'],
+        diagnostics: null
       });
       notify(err?.message || 'Gagal menghubungi layanan transkripsi AI.', 'error');
     }
   }, [audioBuffer, notify, soundOnlyWindowSec, soundEngineChoice, audioRawBytes, audioFileName, lrclibQueryTitle]);
+
+  const applyLrclibCandidate = useCallback((candidate) => {
+    if (!candidate || !Array.isArray(candidate.lines) || candidate.lines.length === 0) return;
+    const offset = audioBuffer ? Math.max(0, Number(startOffsetSec) || 0) : 0;
+    const winSec = audioBuffer ? soundOnlyWindowSec : (candidate.durationSec || 180);
+
+    let clipped = candidate.lines
+      .filter((l) => l.end > offset && l.start < offset + winSec)
+      .map((l) => ({
+        start: Number(Math.max(0, l.start - offset).toFixed(3)),
+        end: Number(Math.min(winSec, Math.max(0.65, l.end - offset)).toFixed(3)),
+        text: l.text,
+        source: 'auto-transcribed'
+      }))
+      .filter((l) => l.end > l.start && l.text);
+
+    if (clipped.length === 0) {
+      clipped = candidate.lines
+        .filter((l) => l.start < winSec)
+        .map((l) => ({ ...l, end: Math.min(winSec, l.end), source: 'auto-transcribed' }));
+    }
+
+    if (clipped.length === 0) {
+      clipped = candidate.lines.slice(0, 12).map((l, idx) => ({
+        start: Number((idx * 2.5).toFixed(2)),
+        end: Number(((idx + 1) * 2.5).toFixed(2)),
+        text: l.text,
+        source: 'auto-transcribed'
+      }));
+    }
+
+    setDetectedLyricsLines(clipped);
+    setDetectedLrcText(formatTranscribedLinesToLrc(clipped));
+    setTranscribeStatus('success');
+    setTranscribeProgress(100);
+    setTranscribeMeta({
+      provider: 'lrclib-synced',
+      detectedLanguage: autoLanguageHint,
+      suggestedTitle: candidate.title || lrclibQueryTitle.trim(),
+      lineCount: clipped.length,
+      effectiveDurationSec: winSec,
+      errorCode: '',
+      errorMessage: '',
+      providerErrors: [],
+      diagnostics: {
+        modelId: 'lrclib-api',
+        passUsed: 'synced-lrc-lookup',
+        rawPeak: 1,
+        rawRms: 0.25,
+        rawTextSample: clipped.slice(0, 2).map((l) => l.text).join(' / '),
+        chunkCount: clipped.length
+      }
+    });
+    setLrclibCandidates([]);
+    setLrclibCandidateReason('');
+    currentTimeRef.current = 0;
+    setCurrentTime(0);
+    notify(`Lirik resmi "${candidate.title}" diterapkan (${clipped.length} baris)!`, 'success');
+  }, [audioBuffer, startOffsetSec, soundOnlyWindowSec, autoLanguageHint, lrclibQueryTitle, notify]);
 
   const handleManualLrclibLookup = async () => {
     const query = lrclibQueryTitle.trim();
@@ -428,38 +494,21 @@ export function LyricMotionView({ onBack, onShowToast }) {
       return;
     }
     setLrclibSearching(true);
+    setLrclibCandidates([]);
+    setLrclibCandidateReason('');
     try {
-      const hit = await searchSyncedLyricsLrcLib({
+      const res = await searchMultipleLrcLibCandidates({
         title: query,
-        audioDurationSec: audioBuffer ? audioBuffer.duration : 0
+        audioDurationSec: audioBuffer ? audioBuffer.duration : 0,
+        maxResults: 5
       });
-      if (!hit.found) {
-        notify(hit.reason || 'Lirik tersinkron tidak ditemukan / selisih durasi > 12s.', 'error');
+      if (!res.found || res.candidates.length === 0) {
+        setLrclibCandidateReason(res.reason || 'Lirik tersinkron tidak ditemukan di LRCLIB.');
+        notify(res.reason || 'Lirik tersinkron tidak ditemukan di LRCLIB.', 'error');
         return;
       }
-      const maxWin = audioBuffer ? soundOnlyWindowSec : hit.durationSec;
-      const clipped = hit.lines
-        .filter((l) => l.start < maxWin)
-        .map((l) => ({ ...l, end: Math.min(maxWin, l.end), source: 'auto-transcribed' }));
-      if (clipped.length === 0) {
-        notify('Baris LRCLIB berada di luar segmen waktu audio ini.', 'error');
-        return;
-      }
-      setDetectedLyricsLines(clipped);
-      setDetectedLrcText(formatTranscribedLinesToLrc(clipped));
-      setTranscribeStatus('success');
-      setTranscribeProgress(100);
-      setTranscribeMeta({
-        provider: 'lrclib-synced',
-        detectedLanguage: autoLanguageHint,
-        suggestedTitle: hit.title || query,
-        lineCount: clipped.length,
-        effectiveDurationSec: maxWin,
-        errorCode: '',
-        errorMessage: '',
-        providerErrors: []
-      });
-      notify(`Lirik resmi LRCLIB ditemukan (${clipped.length} baris)!`, 'success');
+      setLrclibCandidates(res.candidates);
+      notify(`Ditemukan ${res.candidates.length} kandidat lirik resmi LRCLIB. Pilih salah satu lagu!`, 'success');
     } finally {
       setLrclibSearching(false);
     }
@@ -1373,22 +1422,82 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 </div>
 
                 {/* Optional Instant Free LRCLIB Synced Lyrics Lookup */}
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={lrclibQueryTitle}
-                    onChange={(e) => setLrclibQueryTitle(e.target.value)}
-                    placeholder="Opsional: Ketik Judul Lagu untuk tarik Lirik Resmi LRCLIB (Gratis)..."
-                    className="flex-1 min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-medium text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    disabled={lrclibSearching}
-                    onClick={handleManualLrclibLookup}
-                    className="min-h-[44px] px-3.5 py-2 bg-[#E0F2FE] hover:bg-[#BAE6FD] border-2 border-black rounded-xl text-xs font-black text-slate-900 shrink-0"
-                  >
-                    {lrclibSearching ? 'Mencari...' : 'Cari Lirik Resmi (LRCLIB)'}
-                  </button>
+                <div className="space-y-2">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={lrclibQueryTitle}
+                      onChange={(e) => setLrclibQueryTitle(e.target.value)}
+                      placeholder="Opsional: Ketik Judul Lagu untuk tarik Lirik Resmi LRCLIB (Gratis)..."
+                      className="flex-1 min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-medium text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={lrclibSearching}
+                      onClick={handleManualLrclibLookup}
+                      className="min-h-[44px] px-3.5 py-2 bg-[#E0F2FE] hover:bg-[#BAE6FD] border-2 border-black rounded-xl text-xs font-black text-slate-900 shrink-0"
+                    >
+                      {lrclibSearching ? 'Mencari...' : 'Cari Lirik Resmi (LRCLIB)'}
+                    </button>
+                  </div>
+
+                  {lrclibCandidateReason && (
+                    <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-400 rounded-lg px-2.5 py-1.5">
+                      {lrclibCandidateReason}
+                    </p>
+                  )}
+
+                  {lrclibCandidates.length > 0 && (
+                    <div className="p-2.5 bg-slate-50 border-2 border-black rounded-xl space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-black uppercase text-slate-800">
+                          Pilih Lagu Resmi LRCLIB ({lrclibCandidates.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setLrclibCandidates([])}
+                          className="text-[11px] font-bold text-slate-600 hover:text-black underline"
+                        >
+                          Tutup
+                        </button>
+                      </div>
+                      <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                        {lrclibCandidates.map((cand) => (
+                          <div
+                            key={cand.id}
+                            className="p-2 bg-white border border-black rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-black text-slate-900 truncate">
+                                {cand.title} - {cand.artist}
+                              </div>
+                              <div className="text-[11px] font-medium text-slate-600 flex flex-wrap items-center gap-1.5">
+                                <span>{cand.durationSec > 0 ? formatSecToMMSS(cand.durationSec) : 'Full'}</span>
+                                <span>• {cand.lines.length} baris</span>
+                                {cand.isClipDurationMismatch && (
+                                  <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 rounded font-bold text-[10px]">
+                                    Full-track (otomatis dipotong sesuai Start Offset)
+                                  </span>
+                                )}
+                              </div>
+                              {cand.lines[0]?.text && (
+                                <div className="text-[11px] italic text-slate-500 truncate mt-0.5">
+                                  &ldquo;{cand.lines[0].text}&rdquo;
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => applyLrclibCandidate(cand)}
+                              className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 bg-emerald-400 hover:bg-emerald-300 border-2 border-black rounded-lg text-xs font-black text-slate-950 shrink-0"
+                            >
+                              Pakai Lirik Ini
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Real-Time Detected Lyrics Card */}
@@ -1455,6 +1564,27 @@ export function LyricMotionView({ onBack, onShowToast }) {
                           Tulis Lirik Manual di Mode 1
                         </button>
                       </div>
+                      {transcribeMeta.diagnostics && (
+                        <div className="pt-1 border-t border-red-200">
+                          <button
+                            type="button"
+                            onClick={() => setShowTechDiagnostics((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] font-black text-red-900 underline"
+                          >
+                            {showTechDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            <span>Info Teknis Deteksi</span>
+                          </button>
+                          {showTechDiagnostics && (
+                            <div className="mt-1.5 p-2 bg-white border border-red-300 rounded-lg font-mono text-[11px] text-slate-800 space-y-0.5 break-words">
+                              <div>Model: {transcribeMeta.diagnostics.modelId} | Pass: {transcribeMeta.diagnostics.passUsed}</div>
+                              <div>
+                                Level Audio (Peak/RMS): {Number(transcribeMeta.diagnostics.rawPeak || 0).toFixed(3)} / {Number(transcribeMeta.diagnostics.rawRms || 0).toFixed(4)} | Jumlah Baris: {transcribeMeta.lineCount || 0}
+                              </div>
+                              <div>Cuplikan Raw Output: {transcribeMeta.diagnostics.rawTextSample || '(kosong)'}</div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1502,6 +1632,28 @@ export function LyricMotionView({ onBack, onShowToast }) {
                           Buka di Mode Kode
                         </button>
                       </div>
+
+                      {transcribeMeta.diagnostics && (
+                        <div className="pt-1 border-t border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => setShowTechDiagnostics((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] font-black text-slate-700 hover:text-black underline"
+                          >
+                            {showTechDiagnostics ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            <span>Info Teknis Deteksi</span>
+                          </button>
+                          {showTechDiagnostics && (
+                            <div className="mt-1.5 p-2 bg-slate-50 border border-slate-300 rounded-lg font-mono text-[11px] text-slate-800 space-y-0.5 break-words">
+                              <div>Model: {transcribeMeta.diagnostics.modelId} | Pass: {transcribeMeta.diagnostics.passUsed}</div>
+                              <div>
+                                Level Audio (Peak/RMS): {Number(transcribeMeta.diagnostics.rawPeak || 0).toFixed(3)} / {Number(transcribeMeta.diagnostics.rawRms || 0).toFixed(4)} | Jumlah Baris: {transcribeMeta.lineCount || 0}
+                              </div>
+                              <div>Cuplikan Raw Output: {transcribeMeta.diagnostics.rawTextSample || '(kosong)'}</div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

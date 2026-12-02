@@ -1,4 +1,4 @@
-import { extractVocalClarityFloat32 } from './vocalPreprocessor.js';
+import { extractRaw16kMonoFloat32, buildVocalBoosted16kFloat32 } from './vocalPreprocessor.js';
 
 export const WHISPER_MODEL_IDS = {
   fast: 'onnx-community/whisper-tiny',
@@ -19,14 +19,14 @@ function getOrCreateWorker() {
 
 /**
  * Runs 100% client-side Whisper AI speech-to-lyrics inside a dedicated Web Worker
- * with DSP vocal isolation and browser-cache persistence (0 server API keys needed).
+ * using pure-JS 16kHz resampling and 2-pass fp32 encoder inference (0 pre-VAD blockers!).
  */
 export async function runLocalWhisperTranscription({
   audioBuffer,
   startOffsetSec = 0,
   durationSec = null,
   languageHint = 'auto',
-  modelQuality = 'fast',
+  modelQuality = 'accurate',
   onProgress = null,
   signal = null
 } = {}) {
@@ -37,27 +37,38 @@ export async function runLocalWhisperTranscription({
     throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
   }
 
-  onProgress?.(6, 'Memisahkan frekuensi vokal & menghitung DSP...');
-  const dsp = await extractVocalClarityFloat32(audioBuffer, startOffsetSec, durationSec);
+  onProgress?.(6, 'Meresampling audio 16kHz & mempersiapkan 2-Pass Whisper...');
+  const raw = extractRaw16kMonoFloat32(audioBuffer, startOffsetSec, durationSec);
 
   if (signal?.aborted) {
     throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
   }
 
-  if (dsp.rmsEnergy < 0.015) {
+  // Only reject true digital silence (`rawPeak < 0.002 && rawRms < 0.0004`)
+  if (raw.rawPeak < 0.002 && raw.rawRms < 0.0004) {
     return {
       ok: false,
       status: 'no_vocals',
-      code: 'NO_VOCAL_DETECTED',
+      code: 'SILENT_DIGITAL_AUDIO',
       provider: 'local-whisper',
-      effectiveDurationSec: dsp.durationSec,
-      lines: []
+      effectiveDurationSec: raw.durationSec,
+      lines: [],
+      diagnostics: {
+        modelId: WHISPER_MODEL_IDS[modelQuality] || WHISPER_MODEL_IDS.accurate,
+        passUsed: 0,
+        rawPeak: raw.rawPeak,
+        rawRms: raw.rawRms,
+        rawTextSample: '',
+        rawChunkCount: 0,
+        finalLineCount: 0
+      }
     };
   }
 
+  const boostedAudio = buildVocalBoosted16kFloat32(raw.float32Array, raw.sampleRate);
   const worker = getOrCreateWorker();
   const jobId = `whisper_${++jobCounter}_${Date.now()}`;
-  const modelId = WHISPER_MODEL_IDS[modelQuality] || WHISPER_MODEL_IDS.fast;
+  const modelId = WHISPER_MODEL_IDS[modelQuality] || WHISPER_MODEL_IDS.accurate;
 
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -68,7 +79,6 @@ export async function runLocalWhisperTranscription({
 
     const onAbort = () => {
       cleanup();
-      // Terminate stuck inference cleanly so stale worker threads don't compete with new upload
       if (sharedWorker === worker) {
         worker.terminate();
         sharedWorker = null;
@@ -86,13 +96,15 @@ export async function runLocalWhisperTranscription({
       if (msg.jobId !== jobId) return;
 
       if (msg.type === 'model-progress') {
-        const pct = typeof msg.progress === 'number' ? Math.max(10, Math.min(70, Math.round(msg.progress * 0.65))) : 25;
-        onProgress?.(pct, `Menyiapkan Model AI Lokal di Browser (${msg.progress ?? '...'}%) - hanya diunduh 1x...`);
+        const pct = typeof msg.progress === 'number'
+          ? Math.max(10, Math.min(70, Math.round(msg.progress * 0.65)))
+          : 25;
+        onProgress?.(pct, `Menyiapkan Model ${modelQuality === 'accurate' ? 'Whisper Base' : 'Whisper Tiny'} (${msg.progress ?? '...'}%) - di-cache 1x...`);
         return;
       }
 
       if (msg.type === 'transcribe-start') {
-        onProgress?.(74, 'Mendengarkan vokal & menyinkronkan timestamp real-time...');
+        onProgress?.(74, 'Mendengarkan vokal lagu (Pass 1/2 fp32 encoder)...');
         return;
       }
 
@@ -105,13 +117,23 @@ export async function runLocalWhisperTranscription({
       if (msg.type === 'result') {
         cleanup();
         onProgress?.(100, 'Selesai! Lirik & timestamp siap dirender.');
+        const hasLines = Array.isArray(msg.lines) && msg.lines.length > 0;
         resolve({
-          ok: Array.isArray(msg.lines) && msg.lines.length > 0,
-          status: Array.isArray(msg.lines) && msg.lines.length > 0 ? 'success' : 'no_vocals',
-          provider: modelQuality === 'accurate' ? 'local-whisper-base' : 'local-whisper-tiny',
+          ok: hasLines,
+          status: hasLines ? 'success' : 'no_vocals',
+          provider: modelQuality === 'fast' ? 'local-whisper-tiny' : 'local-whisper-base',
           detectedLanguage: languageHint,
-          effectiveDurationSec: dsp.durationSec,
-          lines: msg.lines || []
+          effectiveDurationSec: raw.durationSec,
+          lines: msg.lines || [],
+          diagnostics: msg.diagnostics || {
+            modelId,
+            passUsed: 1,
+            rawPeak: raw.rawPeak,
+            rawRms: raw.rawRms,
+            rawTextSample: String(msg.rawText || '').slice(0, 140),
+            rawChunkCount: 0,
+            finalLineCount: msg.lines?.length || 0
+          }
         });
       }
     };
@@ -123,8 +145,12 @@ export async function runLocalWhisperTranscription({
     onProgress?.(12, 'Memuat mesin Whisper AI di browser...');
     worker.postMessage({
       jobId,
-      float32Audio: dsp.float32Array,
-      durationSec: dsp.durationSec,
+      rawAudio: raw.float32Array,
+      boostedAudio,
+      rawPeak: raw.rawPeak,
+      rawRms: raw.rawRms,
+      energyEnvelope: raw.energyEnvelope,
+      durationSec: raw.durationSec,
       modelId,
       languageHint
     });
