@@ -11,6 +11,7 @@ const ENDPOINT_COSTS = {
 const SEND_COOLDOWN_MS = 15 * 1000;
 const MAX_REQUEST_BYTES = 16 * 1024;
 const UPSTREAM_TIMEOUT_MS = 15 * 1000;
+const BULK_TIMEOUT_MS = 26 * 1000;
 const UPSTREAM_RETRY_DELAY_MS = 500;
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const BROWSER_USER_AGENT =
@@ -26,7 +27,8 @@ let dailyQuotaTracker = {
   cycleKey: '',
   usedToday: 0,
   remainingOverride: null,
-  authMode: 'API_KEY_ACTIVE'
+  authMode: 'API_KEY_ACTIVE',
+  status: 'OPERATIONAL'
 };
 
 const deviceLockMap = new Map();
@@ -86,7 +88,8 @@ function ensureQuotaCycle(nowMs = Date.now()) {
       cycleKey: win.cycleKey,
       usedToday: 0,
       remainingOverride: null,
-      authMode: 'API_KEY_ACTIVE'
+      authMode: 'API_KEY_ACTIVE',
+      status: 'OPERATIONAL'
     };
   }
   return win;
@@ -142,6 +145,7 @@ function recordQuotaUsage(actionName, upstream, nowMs = Date.now()) {
   if (upstream?.authMode) {
     dailyQuotaTracker.authMode = upstream.authMode;
   }
+  dailyQuotaTracker.status = 'OPERATIONAL';
   return buildPublicLimitSnapshot(nowMs, cost);
 }
 
@@ -456,7 +460,7 @@ function unwrapUpstreamMessageText(rawText, parsedJson, redactSecrets = []) {
   return redactSecret(compact.slice(0, 260), redactSecrets);
 }
 
-export function extractCleanUpstreamError(rawText, parsedJson, redactSecrets = []) {
+export function extractCleanUpstreamError(rawText, parsedJson, redactSecrets = [], actionContext = '') {
   const unwrapped = unwrapUpstreamMessageText(rawText, parsedJson, redactSecrets);
   const rawBlob = redactSecret(
     [
@@ -477,7 +481,9 @@ export function extractCleanUpstreamError(rawText, parsedJson, redactSecrets = [
       code: 'FIREBASE_EMAIL_QUOTA_EXCEEDED',
       httpStatus: 429,
       message:
-        'Kuota kirim email login dari server Web Alight Motion sedang penuh hari ini. Gunakan cara cepat: minta email Magic Link lewat aplikasi Alight Motion di HP, salin URL-nya, lalu langsung tempel di Langkah 2 (atau gunakan Mode 2: Akun VIP Instan).'
+        actionContext === 'bulk'
+          ? 'Kuota pengiriman email verifikasi Firebase dari server Alight Motion sedang penuh hari ini. Jatah perangkat Anda aman tidak terpotong.'
+          : 'Kuota kirim email login dari server Web Alight Motion sedang penuh hari ini. Gunakan cara cepat: minta email Magic Link lewat aplikasi Alight Motion di HP, salin URL-nya, lalu langsung tempel di Langkah 2 (atau gunakan Mode 2: Akun VIP Instan).'
     };
   }
 
@@ -526,6 +532,17 @@ export function extractCleanUpstreamError(rawText, parsedJson, redactSecrets = [
     };
   }
 
+  if (actionContext === 'bulk' && /polling|mail\.tm|verification email|timed?\s*out|timeout/i.test(rawBlob)) {
+    return {
+      code: 'BULK_POLLING_TIMEOUT',
+      httpStatus: 504,
+      message:
+        unwrapped
+          ? `${unwrapped}. Jatah perangkat Anda aman tidak terpotong.`
+          : 'Server kehabisan waktu saat menunggu email verifikasi akun baru. Jatah perangkat Anda aman tidak terpotong.'
+    };
+  }
+
   return {
     code: null,
     httpStatus: null,
@@ -556,7 +573,11 @@ function shouldRetryQueryOnly(resObj, redactSecrets) {
   return /api\s+key\s+is\s+missing|missing\s+api\s+key/i.test(msg);
 }
 
-async function executeJakyPost(endpointPath, payload, { includeHeader = true, apiKey = '', redactSecrets = [] } = {}) {
+async function executeJakyPost(
+  endpointPath,
+  payload,
+  { includeHeader = true, apiKey = '', redactSecrets = [], timeoutMs = UPSTREAM_TIMEOUT_MS } = {}
+) {
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
@@ -564,12 +585,13 @@ async function executeJakyPost(endpointPath, payload, { includeHeader = true, ap
     ...(includeHeader && apiKey ? { 'x-jaky-key': apiKey } : {})
   };
   const targetUrl = buildJakyEndpointUrl(endpointPath, apiKey);
+  const startedAt = Date.now();
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await fetch(targetUrl, {
         method: 'POST',
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
         headers,
         body: JSON.stringify(payload || {})
       });
@@ -611,19 +633,21 @@ async function executeJakyPost(endpointPath, payload, { includeHeader = true, ap
       };
     } catch (err) {
       const cause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
-      if (attempt === 0 && isRetryableNetworkError(err)) {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      if (attempt === 0 && !isTimeout && Date.now() - startedAt < 5000 && isRetryableNetworkError(err)) {
         console.warn(`[AM-PREMIUM] Jaky ${endpointPath} retry (${cause})...`);
         await new Promise((resolve) => setTimeout(resolve, UPSTREAM_RETRY_DELAY_MS));
         continue;
       }
       const safeErr = new Error(redactSecret(err?.message || 'Network error', redactSecrets));
+      safeErr.name = err?.name || 'Error';
       safeErr.code = err?.code || err?.cause?.code;
       throw safeErr;
     }
   }
 }
 
-export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = undefined) {
+export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = undefined, options = {}) {
   const keyInfo = overrideKeyInfo || resolveCleanJakyKey();
   if (!keyInfo.ok) {
     const err = new Error(
@@ -635,12 +659,14 @@ export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = 
   }
 
   const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
+  const timeoutMs = Number(options?.timeoutMs) || UPSTREAM_TIMEOUT_MS;
 
   // Attempt 1: Dual auth via query ?apikey= and x-jaky-key header.
   const attempt1 = await executeJakyPost(endpointPath, payload, {
     includeHeader: true,
     apiKey: keyInfo.apiKey,
-    redactSecrets
+    redactSecrets,
+    timeoutMs
   });
 
   if (attempt1.ok && isJakyPositive(attempt1.data)) {
@@ -666,7 +692,8 @@ export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = 
   const attempt2 = await executeJakyPost(endpointPath, payload, {
     includeHeader: false,
     apiKey: keyInfo.apiKey,
-    redactSecrets
+    redactSecrets,
+    timeoutMs
   });
 
   return {
@@ -677,12 +704,13 @@ export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = 
   };
 }
 
-function buildFriendlyJakyError(upstream, fallbackContextMsg) {
+function buildFriendlyJakyError(upstream, fallbackContextMsg, actionContext = '') {
   const status = Number(upstream?.status || 502);
   const parsedClean = extractCleanUpstreamError(
     upstream?.rawText || '',
     upstream?.data || {},
-    upstream?.redactSecrets || []
+    upstream?.redactSecrets || [],
+    actionContext
   );
 
   if (parsedClean.code) {
@@ -715,6 +743,10 @@ function buildFriendlyJakyError(upstream, fallbackContextMsg) {
     message = rawMsg || 'Server aktivasi sedang sibuk sementara. Silakan coba beberapa saat lagi.';
   }
 
+  if (actionContext === 'bulk' && !/tidak terpotong/i.test(message)) {
+    message = `${message} Jatah perangkat Anda aman tidak terpotong.`;
+  }
+
   return { httpStatus, code, message };
 }
 
@@ -738,20 +770,39 @@ function extractIsoExpiry(rawContainer, fallbackNowMs) {
   return isoCandidate || '';
 }
 
-function sanitizeBulkUserData(rawData, nowMs) {
-  const account = Array.isArray(rawData?.data)
-    ? rawData.data[0]
-    : rawData?.result || rawData;
-  const firstUser = Array.isArray(account?.user?.users) ? account.user.users[0] : null;
+export function sanitizeBulkUserData(rawData, nowMs = Date.now()) {
+  const account = Array.isArray(rawData?.accounts) && rawData.accounts.length > 0
+    ? rawData.accounts[0]
+    : Array.isArray(rawData?.data) && rawData.data.length > 0
+      ? rawData.data[0]
+      : rawData?.result && typeof rawData.result === 'object'
+        ? rawData.result
+        : rawData;
+
+  const firstUser = Array.isArray(account?.user?.users) ? account.user.users[0] : account?.user;
   const premiumResult = account?.premium?.result || account?.premium || rawData?.result || account;
+  const rawInbox =
+    account?.mailAccessUrl ||
+    account?.inboxUrl ||
+    (typeof account?.inbox === 'string' ? account.inbox : account?.inbox?.url) ||
+    rawData?.mailAccessUrl ||
+    rawData?.inboxUrl ||
+    'https://mail.tm';
 
   return {
-    email: String(account?.email || firstUser?.email || '').trim(),
-    password: String(account?.password || '').trim(),
-    mailAccessUrl: String(account?.mailAccessUrl || rawData?.mailAccessUrl || 'https://mail.tm').trim(),
+    email: String(account?.email || firstUser?.email || rawData?.email || '').trim(),
+    password: String(account?.password || account?.pass || rawData?.password || '').trim(),
+    mailAccessUrl: String(rawInbox || 'https://mail.tm').trim(),
     instructions: String(account?.instructions || rawData?.instructions || '').trim(),
     planName: '1-Year VIP Pro',
-    orderId: String(firstUser?.localId || account?.orderId || account?.uid || '').trim(),
+    orderId: String(
+      firstUser?.localId ||
+        account?.orderId ||
+        account?.uid ||
+        rawData?.orderId ||
+        (account?.token ? String(account.token).slice(0, 20) : '')
+    ).trim(),
+    ...(account?.token ? { token: String(account.token).trim() } : {}),
     validUntil: extractIsoExpiry(premiumResult, nowMs),
     status: 'ACTIVE'
   };
@@ -859,6 +910,7 @@ export default async function handler(req, res) {
 
     return res.status(200).json({
       success: true,
+      status: dailyQuotaTracker.status || 'OPERATIONAL',
       limit: limitSnapshot,
       deviceLocked: lockState.deviceLocked,
       deviceUnlockAt: lockState.deviceUnlockAt,
@@ -928,6 +980,7 @@ export default async function handler(req, res) {
       const upstreamMsg = extractJakyMessage(upstream, upstream.redactSecrets);
       return res.status(200).json({
         success: true,
+        status: 'OPERATIONAL',
         email: cleanEmail,
         message: upstreamMsg || `Magic Link berhasil dikirim ke ${cleanEmail}. Cek Kotak Masuk atau folder Spam.`,
         cooldownSec: 15,
@@ -1007,6 +1060,7 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         success: true,
+        status: 'OPERATIONAL',
         mode: 'verify',
         authenticated: true,
         premiumActive: true,
@@ -1043,9 +1097,12 @@ export default async function handler(req, res) {
     }
 
     try {
-      const upstream = await callJakyEndpoint('/v1/alight-motion/bulk', {
-        count: 1
-      });
+      const upstream = await callJakyEndpoint(
+        '/v1/alight-motion/bulk',
+        { count: '1' },
+        undefined,
+        { timeoutMs: BULK_TIMEOUT_MS }
+      );
 
       const nowAfterMs = Date.now();
       const userData = sanitizeBulkUserData(upstream.data, nowAfterMs);
@@ -1061,7 +1118,8 @@ export default async function handler(req, res) {
         }
         const errInfo = buildFriendlyJakyError(
           upstream,
-          'Gagal membuat akun Alight Motion VIP baru. Jatah perangkat Anda aman tidak terpotong.'
+          'Server upstream belum mengembalikan akun Alight Motion VIP baru.',
+          'bulk'
         );
         return res.status(errInfo.httpStatus).json({
           success: false,
@@ -1079,6 +1137,7 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         success: true,
+        status: 'OPERATIONAL',
         mode: 'bulk',
         authenticated: true,
         premiumActive: true,
@@ -1090,11 +1149,19 @@ export default async function handler(req, res) {
         deviceUnlockAt: lockedRecord.unlockAtIso
       });
     } catch (err) {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timeout/i.test(err?.message || '');
+      if (isTimeout) {
+        return res.status(504).json({
+          success: false,
+          code: 'BULK_POLLING_TIMEOUT',
+          message: 'Proses pembuatan akun VIP di server melampaui batas waktu 26 detik (polling email sedang lambat). Jatah perangkat Anda aman tidak terpotong. Silakan coba lagi.'
+        });
+      }
       const netCause = redactSecret(err?.cause?.code || err?.code || err?.message || 'Network error', redactSecrets);
       return res.status(503).json({
         success: false,
         code: 'UPSTREAM_NETWORK_ERROR',
-        message: `Gagal membuat akun VIP instan (${netCause}). Jatah perangkat Anda tidak terpotong.`
+        message: `Gagal terhubung saat membuat akun VIP instan (${netCause}). Jatah perangkat Anda aman tidak terpotong.`
       });
     }
   }

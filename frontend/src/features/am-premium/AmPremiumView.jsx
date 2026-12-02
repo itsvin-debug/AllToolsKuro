@@ -207,32 +207,22 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const linkValidation = useMemo(() => validateMagicLinkDetails(cleanedLink), [cleanedLink]);
   const linkHasValue = cleanedLink.length > 0;
   const isMagicLinkValid = linkValidation.valid;
-  const isGlobalQuotaEmpty = Boolean(limitData) && quotaSummary.remaining <= 0;
-  const isMissingServerEnv = limitErrorMeta?.code === 'MISSING_SERVER_ENV';
   const anyActionBusy = isSending || isVerifying || isGeneratingBulk;
 
+  // Allow real-time attempts while device hasn't consumed today's successful lock.
   const canSubmitSend =
-    !limitLoading &&
-    !isMissingServerEnv &&
     isGmailValid &&
-    !isGlobalQuotaEmpty &&
     !quotaSummary.isDeviceLocked &&
     !anyActionBusy &&
     sendCooldownSec <= 0;
 
   const canSubmitVerify =
-    !limitLoading &&
-    !isMissingServerEnv &&
     isGmailValid &&
     isMagicLinkValid &&
-    !isGlobalQuotaEmpty &&
     !quotaSummary.isDeviceLocked &&
     !anyActionBusy;
 
   const canSubmitBulk =
-    !limitLoading &&
-    !isMissingServerEnv &&
-    !isGlobalQuotaEmpty &&
     !quotaSummary.isDeviceLocked &&
     !anyActionBusy;
 
@@ -261,7 +251,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         });
         return;
       }
-      if (quotaSummary.isDeviceLocked || isGlobalQuotaEmpty || sendCooldownSec > 0) return;
+      if (quotaSummary.isDeviceLocked || sendCooldownSec > 0) return;
 
       setIsSending(true);
       setStep1Status({ type: '', code: '', message: '' });
@@ -315,7 +305,6 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     [
       isGmailValid,
       quotaSummary.isDeviceLocked,
-      isGlobalQuotaEmpty,
       sendCooldownSec,
       normalizedGmail,
       deviceId,
@@ -368,7 +357,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         linkInputRef.current?.focus();
         return;
       }
-      if (quotaSummary.isDeviceLocked || isGlobalQuotaEmpty) return;
+      if (quotaSummary.isDeviceLocked) return;
 
       setIsVerifying(true);
       setStep2Status({ type: '', code: '', message: '' });
@@ -421,7 +410,6 @@ export default function AmPremiumView({ onBack, onShowToast }) {
       isMagicLinkValid,
       linkValidation.message,
       quotaSummary.isDeviceLocked,
-      isGlobalQuotaEmpty,
       normalizedGmail,
       cleanedLink,
       deviceId,
@@ -1193,7 +1181,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
             {isGeneratingBulk ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Membuat Akun AM 1-Year VIP...</span>
+                <span>Membuat akun &amp; mengaktifkan 1-Year VIP (±15–20 detik)...</span>
               </>
             ) : (
               <span>Buat Akun AM 1-Year VIP Sekarang</span>
