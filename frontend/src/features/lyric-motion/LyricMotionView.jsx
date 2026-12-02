@@ -21,10 +21,18 @@ import {
   Timer,
   Film,
   BookOpen,
-  Camera
+  SlidersHorizontal,
+  Sparkles,
+  Video,
+  ShieldCheck,
+  ShieldAlert,
+  ChevronDown,
+  ChevronUp,
+  HelpCircle
 } from 'lucide-react';
 import CosmicBackButton from '../../shared/components/CosmicBackButton';
 import { copyTextToClipboard } from '../../shared/utils/clipboard';
+import { OptionFieldHeader } from './OptionFieldHeader.jsx';
 import { KINETIC_SKILL_MARKDOWN, buildAiPromptWithSkill } from './skillBridge.js';
 import {
   parseTimestampToSec,
@@ -47,39 +55,116 @@ import {
   programToSchemaJsonCode,
   compileChoreographyCode
 } from './lyricToCodeCompiler.js';
+import {
+  DEFAULT_DIRECTION_CONFIG,
+  TEXT_DIRECTION_CHIPS,
+  parseEditReferenceText
+} from './textDirectionEngine.js';
+import { analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
+import { verifySoundMatchesLyrics } from './audioLyricVerifier.js';
 import { bakeCameraTrajectory } from './cameraRig.js';
 import { CINEMA_CODE_STYLES, renderSceneFrame } from './sceneRenderers.js';
 import { ASPECT_RATIO_PRESETS, exportKineticVideo1080p } from './videoExporter.js';
 
+const TRANSITION_STYLE_OPTIONS = [
+  { id: 'camera-glide', label: 'Smooth Camera Glide' },
+  { id: 'snap-cut', label: 'Snap Cut' },
+  { id: 'zoom-focus', label: 'Zoom-In Focus' },
+  { id: 'glitch-shift', label: 'Subtle Glitch Shift' },
+  { id: 'vertical-mask', label: 'Vertical Mask Reveal' }
+];
+
+const LAYOUT_VARIANT_OPTIONS = [
+  { id: 'full-ide', label: 'Full IDE + Minimap + Terminal' },
+  { id: 'clean-frameless', label: 'Clean Frameless Code' },
+  { id: 'split-diff', label: 'Split Diff Cinema' },
+  { id: 'floating-glass', label: 'Floating Glass Editor' }
+];
+
+const CURSOR_STYLE_OPTIONS = [
+  { id: 'block', label: 'Amber Block' },
+  { id: 'thin-bar', label: 'Thin Bar (|)' },
+  { id: 'underline', label: 'Underline (_)' },
+  { id: 'minimal-pulse', label: 'Minimal Pulse' }
+];
+
+const OUTRO_STYLE_OPTIONS = [
+  { id: 'terminal-error', label: 'Terminal Error Klasik' },
+  { id: 'melancholy-trace', label: 'Stack-Trace Melankolis' },
+  { id: 'clean-exit', label: 'Clean Exit Status 0' },
+  { id: 'silent-fade', label: 'Silent Fade Out' }
+];
+
 export function LyricMotionView({ onBack, onShowToast }) {
+  // Core mode & content
   const [inputMode, setInputMode] = useState('lyrics'); // 'lyrics' | 'code'
   const [songTitle, setSongTitle] = useState('Heart');
   const [artist, setArtist] = useState('Midnight Studio');
   const [codeLanguage, setCodeLanguage] = useState('javascript');
-
   const [lyricsText, setLyricsText] = useState(SAMPLE_LYRICS_PRESET);
   const [codeText, setCodeText] = useState(PROGRAM_CODE_TEMPLATES.schemaJsonHeart.code);
 
+  // Guides & panels visibility
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [proOpen, setProOpen] = useState(true);
+
+  // Style & ratio baseline
   const [selectedStyle, setSelectedStyle] = useState('oled-vscode-amber');
-  const [autoCutAngles, setAutoCutAngles] = useState(true);
   const [aspectRatio, setAspectRatio] = useState('9:16');
   const [manualBpm, setManualBpm] = useState(115);
 
-  // Audio state
+  // Feature 1: Text Direction
+  const [directionText, setDirectionText] = useState('');
+  const parsedDirection = useMemo(() => parseEditReferenceText(directionText), [directionText]);
+
+  // Feature 2: Video Reference + Strict Gatekeeper
+  const [videoRefStatus, setVideoRefStatus] = useState({ state: 'idle', progress: 0, result: null, fileName: '' });
+
+  // Pro Controls (explicit user overrides blended cleanly over Text Direction & Video DNA)
+  const [proControls, setProControls] = useState({
+    transitionStyle: null,
+    layoutVariant: null,
+    cursorStyle: null,
+    cursorGlowIntensity: 0.55,
+    typingSpeedMultiplier: null,
+    cameraSmoothness: null,
+    fontScale: null,
+    beatZoomStrength: 0.35,
+    showLineNumbers: true,
+    showMinimap: true,
+    showTerminalOutro: true,
+    filmGrain: null,
+    autoCutAngles: true,
+    outroStyle: null,
+    syntaxPatternMode: 'auto-rotate',
+    customFileName: '',
+    customErrorMessage: '',
+    customFinalComment: ''
+  });
+
+  // Audio + Sound-Lyric Verification state
   const [audioFileName, setAudioFileName] = useState('');
+  const [audioRawBytes, setAudioRawBytes] = useState(null);
   const [audioBuffer, setAudioBuffer] = useState(null);
   const [audioAnalysis, setAudioAnalysis] = useState(null);
   const [startOffsetInput, setStartOffsetInput] = useState('00:00');
   const [isDecodingAudio, setIsDecodingAudio] = useState(false);
   const [isDragOverStage, setIsDragOverStage] = useState(false);
+  const [audioVerification, setAudioVerification] = useState({
+    verified: true,
+    status: 'idle',
+    scorePct: 100,
+    reasons: [],
+    badgeTitle: 'Mode Visual Sunyi (Tanpa Audio)',
+    details: 'Unggah audio MP3/WAV/M4A untuk verifikasi vokal & sinkronisasi otomatis.',
+    vocalSegments: []
+  });
 
-  // Playback & Tap-Sync state
+  // Playback & UI refs
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [tapCursor, setTapCursor] = useState(0);
   const [stageModalOpen, setStageModalOpen] = useState(false);
-
-  // Modals & Console state
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
   const [copiedAiPrompt, setCopiedAiPrompt] = useState(false);
@@ -96,6 +181,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
   const resultVideoRef = useRef(null);
   const lrcInputRef = useRef(null);
   const audioInputRef = useRef(null);
+  const videoRefInputRef = useRef(null);
   const exportAbortRef = useRef(null);
   const playbackRafRef = useRef(null);
   const currentTimeRef = useRef(0);
@@ -127,7 +213,59 @@ export function LyricMotionView({ onBack, onShowToast }) {
     setAudioAnalysis(analysis);
   }, [audioBuffer, startOffsetSec]);
 
-  // Compile raw lyrics / .lrc into poetic syntax-highlighted code lines + terminal outro
+  // Run multi-layer Sound <-> Lyrics verification automatically whenever audio/lyrics/title/offset changes
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      const parsedCheck = parseLyricsInput(lyricsText, { bpm: effectiveBpm });
+      const res = await verifySoundMatchesLyrics({
+        arrayBuffer: audioRawBytes,
+        fileName: audioFileName,
+        audioBuffer,
+        songTitle,
+        lyricsText,
+        startOffsetSec,
+        durationSec: audioBuffer ? Math.min(120, Math.max(3, audioBuffer.duration - startOffsetSec)) : null,
+        hasManualLrc: parsedCheck.hasTimestamps
+      });
+      if (!cancelled) {
+        setAudioVerification(res);
+      }
+    };
+    check();
+    return () => { cancelled = true; };
+  }, [audioRawBytes, audioFileName, audioBuffer, songTitle, lyricsText, startOffsetSec, effectiveBpm]);
+
+  // Merge effective Studio Options: Baseline <- Video DNA <- Text Direction <- Explicit Pro Overrides
+  const effectiveStudioOptions = useMemo(() => {
+    const dna = videoRefStatus.result?.passed ? videoRefStatus.result : null;
+    return {
+      ...DEFAULT_DIRECTION_CONFIG,
+      ...(dna?.dna ? {
+        typingSpeedMultiplier: dna.dna.typingTempoScale,
+        transitionStyle: dna.dna.recommendedTransition,
+        cameraSmoothness: dna.dna.cameraEnergy === 'dinamis' ? 0.36 : 0.62
+      } : {}),
+      ...(dna?.palette ? { videoDnaPalette: dna.palette } : {}),
+      ...(parsedDirection.hasCustomDirection ? parsedDirection : {}),
+      // Explicit Pro sliders/selects win when touched
+      transitionStyle: proControls.transitionStyle ?? (parsedDirection.hasCustomDirection ? parsedDirection.transitionStyle : (dna?.dna?.recommendedTransition || DEFAULT_DIRECTION_CONFIG.transitionStyle)),
+      layoutVariant: proControls.layoutVariant ?? (parsedDirection.hasCustomDirection ? parsedDirection.layoutVariant : DEFAULT_DIRECTION_CONFIG.layoutVariant),
+      cursorStyle: proControls.cursorStyle ?? (parsedDirection.hasCustomDirection ? parsedDirection.cursorStyle : DEFAULT_DIRECTION_CONFIG.cursorStyle),
+      cursorGlowIntensity: proControls.cursorGlowIntensity ?? parsedDirection.cursorGlowIntensity,
+      typingSpeedMultiplier: proControls.typingSpeedMultiplier ?? (parsedDirection.hasCustomDirection ? parsedDirection.typingSpeedMultiplier : (dna?.dna?.typingTempoScale || 1.0)),
+      cameraSmoothness: proControls.cameraSmoothness ?? (parsedDirection.hasCustomDirection ? parsedDirection.cameraSmoothness : 0.58),
+      fontScale: proControls.fontScale ?? (parsedDirection.hasCustomDirection ? parsedDirection.fontScale : 1.0),
+      beatZoomStrength: proControls.beatZoomStrength ?? parsedDirection.beatZoomStrength,
+      filmGrain: proControls.filmGrain ?? parsedDirection.filmGrain,
+      outroStyle: proControls.outroStyle ?? (parsedDirection.hasCustomDirection ? parsedDirection.outroStyle : 'terminal-error'),
+      showLineNumbers: proControls.showLineNumbers,
+      showMinimap: proControls.showMinimap,
+      showTerminalOutro: proControls.showTerminalOutro,
+      autoCutAngles: proControls.autoCutAngles
+    };
+  }, [videoRefStatus, parsedDirection, proControls]);
+
   const parsedLyrics = useMemo(() => {
     const remainingAudio = audioBuffer ? Math.max(5, audioBuffer.duration - startOffsetSec) : 0;
     return parseLyricsInput(lyricsText, {
@@ -143,9 +281,28 @@ export function LyricMotionView({ onBack, onShowToast }) {
       songTitle: songTitle.trim() || 'Heart',
       artist: artist.trim() || 'Midnight Studio',
       language: codeLanguage,
-      theme: selectedStyle
+      theme: selectedStyle,
+      vocalSegments: audioVerification.verified ? audioVerification.vocalSegments : null,
+      hasManualTimestamps: parsedLyrics.hasTimestamps,
+      customFileName: proControls.customFileName,
+      customErrorMessage: proControls.customErrorMessage,
+      customFinalComment: proControls.customFinalComment,
+      outroStyle: effectiveStudioOptions.outroStyle,
+      syntaxPatternMode: proControls.syntaxPatternMode
     });
-  }, [parsedLyrics, songTitle, artist, codeLanguage, selectedStyle]);
+  }, [
+    parsedLyrics,
+    songTitle,
+    artist,
+    codeLanguage,
+    selectedStyle,
+    audioVerification,
+    proControls.customFileName,
+    proControls.customErrorMessage,
+    proControls.customFinalComment,
+    proControls.syntaxPatternMode,
+    effectiveStudioOptions.outroStyle
+  ]);
 
   const compiledDirectCode = useMemo(() => {
     if (inputMode !== 'code') {
@@ -185,16 +342,16 @@ export function LyricMotionView({ onBack, onShowToast }) {
     return Math.max(3, lyricsCodeProgram.totalDurationSec || 14);
   }, [inputMode, compiledDirectCode, lyricsCodeProgram, audioBuffer, startOffsetSec]);
 
-  // Bake 120Hz deterministic spring camera trajectory whenever program/audio/angle mode changes
   const cameraTimeline = useMemo(() => {
     if (!activeProgram) return null;
     return bakeCameraTrajectory({
       program: activeProgram,
       audioAnalysis,
       fallbackBpm: effectiveBpm,
-      autoCutAngles
+      autoCutAngles: effectiveStudioOptions.autoCutAngles,
+      studioOptions: effectiveStudioOptions
     });
-  }, [activeProgram, audioAnalysis, effectiveBpm, autoCutAngles]);
+  }, [activeProgram, audioAnalysis, effectiveBpm, effectiveStudioOptions]);
 
   const displayLines = useMemo(() => getDisplayLineIndexes(lyricsText), [lyricsText]);
   const aspectSpec = ASPECT_RATIO_PRESETS[aspectRatio] || ASPECT_RATIO_PRESETS['9:16'];
@@ -213,7 +370,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     try {
       audioPlaySrcRef.current?.stop();
     } catch {
-      // Ignore already stopped source node
+      // Ignore already stopped source
     }
     audioPlaySrcRef.current = null;
     if (audioPlayCtxRef.current) {
@@ -225,7 +382,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
   const startLiveAudioFrom = useCallback(async (localTimeSec) => {
     stopLiveAudioNode();
     if (!audioBuffer) return;
-
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
 
@@ -269,10 +425,21 @@ export function LyricMotionView({ onBack, onShowToast }) {
         preset: selectedStyle,
         audio: audioTelemetry,
         customRenderFn,
+        studioOptions: effectiveStudioOptions,
         onRuntimeError: (msg) => setRuntimeConsoleError((prev) => (prev === msg ? prev : msg))
       });
     }
-  }, [audioAnalysis, effectiveBpm, totalDurationSec, activeProgram, cameraTimeline, selectedStyle, customRenderFn, stageModalOpen]);
+  }, [
+    audioAnalysis,
+    effectiveBpm,
+    totalDurationSec,
+    activeProgram,
+    cameraTimeline,
+    selectedStyle,
+    customRenderFn,
+    effectiveStudioOptions,
+    stageModalOpen
+  ]);
 
   function clampTime(val, max) {
     return Math.max(0, Math.min(max, Number(val) || 0));
@@ -378,17 +545,18 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (!file) return;
     setIsDecodingAudio(true);
     try {
+      const rawBuf = await file.arrayBuffer();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error('Browser tidak mendukung Web Audio API.');
+
       const decoded = await decodeAudioFile(file);
+      setAudioRawBytes(rawBuf);
       setAudioBuffer(decoded);
       setAudioFileName(file.name);
-      if (songTitle === 'Heart') {
-        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
-        if (cleanTitle) setSongTitle(cleanTitle.slice(0, 32));
-      }
       setIsPlaying(false);
       currentTimeRef.current = 0;
       setCurrentTime(0);
-      notify(`Audio "${file.name}" dimuat (${formatSecToMMSS(decoded.duration)}).`, 'success');
+      notify(`Audio "${file.name}" dimuat (${formatSecToMMSS(decoded.duration)}). Menjalankan audit vokal...`, 'info');
     } catch (err) {
       notify(err?.message || 'Gagal membaca file audio.', 'error');
     } finally {
@@ -396,13 +564,35 @@ export function LyricMotionView({ onBack, onShowToast }) {
     }
   };
 
+  const handleVideoRefUpload = async (file) => {
+    if (!file) return;
+    setVideoRefStatus({ state: 'analyzing', progress: 5, result: null, fileName: file.name });
+    try {
+      const res = await analyzeReferenceVideoFile(file, (pct) => {
+        setVideoRefStatus((prev) => ({ ...prev, progress: pct }));
+      });
+      setVideoRefStatus({ state: 'done', progress: 100, result: res, fileName: file.name });
+      if (res.passed) {
+        notify(`Referensi video LOLOS (${res.confidencePct}%) & gaya DNA diterapkan!`, 'success');
+      } else {
+        notify(`Referensi video ditolak (${res.confidencePct}%): bukan video Code Motion Graphic.`, 'error');
+      }
+    } catch (err) {
+      setVideoRefStatus({
+        state: 'done',
+        progress: 100,
+        fileName: file.name,
+        result: { passed: false, confidencePct: 0, reason: err?.message || 'Gagal menganalisis video referensi.' }
+      });
+      notify(err?.message || 'Gagal menganalisis video referensi.', 'error');
+    }
+  };
+
   const handleStageDrop = (e) => {
     e.preventDefault();
     setIsDragOverStage(false);
     const file = e.dataTransfer?.files?.[0];
-    if (file) {
-      handleAudioFileLoad(file);
-    }
+    if (file) handleAudioFileLoad(file);
   };
 
   const handleLrcImport = (e) => {
@@ -412,7 +602,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     reader.onload = () => {
       setLyricsText(String(reader.result || ''));
       setTapCursor(0);
-      notify(`File "${file.name}" berhasil dimuat.`, 'success');
+      notify(`File "${file.name}" dimuat.`, 'success');
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -427,15 +617,13 @@ export function LyricMotionView({ onBack, onShowToast }) {
     const targetLine = displayLines[targetIdx];
     const updated = tapSyncSetLineTimestamp(lyricsText, targetLine.rawIndex, currentTimeRef.current);
     setLyricsText(updated);
-
     const nextCursor = targetIdx + 1 < displayLines.length ? targetIdx + 1 : 0;
     setTapCursor(nextCursor);
     notify(`Baris ${targetIdx + 1} di-sync ke ${formatSecToMMSS(currentTimeRef.current)}.`, 'success');
   };
 
   const handleConvertToCodeMode = () => {
-    const jsonSchema = programToSchemaJsonCode(lyricsCodeProgram);
-    setCodeText(jsonSchema);
+    setCodeText(programToSchemaJsonCode(lyricsCodeProgram));
     setInputMode('code');
     notify('Lirik & Terminal Outro diubah menjadi Schema Kode JSON!', 'success');
   };
@@ -453,9 +641,9 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (res?.success) {
       setCopiedAiPrompt(true);
       setTimeout(() => setCopiedAiPrompt(false), 2000);
-      notify('Prompt AI + SKILL.md Film Kode disalin ke clipboard!', 'success');
+      notify('Prompt AI + SKILL.md disalin ke clipboard!', 'success');
     } else {
-      notify(res?.message || 'Gagal menyalin ke clipboard.', 'error');
+      notify(res?.message || 'Gagal menyalin.', 'error');
     }
   };
 
@@ -464,9 +652,9 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (res?.success) {
       setCopiedSkill(true);
       setTimeout(() => setCopiedSkill(false), 2000);
-      notify('Isi SKILL.md berhasil disalin!', 'success');
+      notify('Isi SKILL.md disalin!', 'success');
     } else {
-      notify(res?.message || 'Gagal menyalin SKILL.md.', 'error');
+      notify(res?.message || 'Gagal menyalin.', 'error');
     }
   };
 
@@ -481,6 +669,10 @@ export function LyricMotionView({ onBack, onShowToast }) {
   };
 
   const handleGenerateVideo1080p = async () => {
+    if (audioBuffer && !audioVerification.verified) {
+      notify(`Generasi dibatalkan: ${audioVerification.details}`, 'error');
+      return;
+    }
     if (inputMode === 'code' && !compiledDirectCode.ok) {
       notify(`Perbaiki error di Editor Kode dulu: ${compiledDirectCode.error}`, 'error');
       return;
@@ -506,6 +698,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
         audioAnalysis,
         startOffsetSec,
         customRenderFn,
+        studioOptions: effectiveStudioOptions,
         signal: controller.signal,
         onProgress: (pct) => setExportProgress(pct),
         onRuntimeError: (msg) => setRuntimeConsoleError(msg)
@@ -532,7 +725,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
         await vid.requestFullscreen();
         return;
       } catch {
-        // Fallback modal below for iOS/mobile browsers
+        // Fallback overlay below
       }
     }
     setVideoModalOpen(true);
@@ -550,8 +743,10 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (isPlaying) startLiveAudioFrom(next);
   };
 
+  const isAudioRejected = Boolean(audioBuffer && audioVerification.status === 'rejected');
+
   return (
-    <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-28 space-y-5">
+    <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-32 space-y-5">
       {/* Header bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <CosmicBackButton onClick={onBack} label="Kembali ke Beranda" />
@@ -573,8 +768,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
         </div>
       </div>
 
-      {/* Studio Banner */}
-      <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000]">
+      {/* Studio Hero Banner */}
+      <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5">
             <div className="w-12 h-12 shrink-0 rounded-xl bg-[#050507] text-[#ff7a18] border-2 border-black flex items-center justify-center shadow-[2px_2px_0px_#000]">
@@ -585,8 +780,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 Kinetic Lyric Studio
               </h1>
               <p className="text-xs sm:text-sm text-slate-700 font-medium mt-0.5 leading-relaxed">
-                Ubah lirik lagu atau file .LRC menjadi Film Kode Sinematik dengan syntax highlighting asli,
-                kamera pegas 120Hz mengikuti kursor ketik, jeda instrumental puitis, dan Terminal Outro 1080p.
+                Buat Film Kode Sinematik 1080p dari lirik lagu/.LRC dengan Arahan Teks, Ekstraktor Video Referensi,
+                Verifikasi Vokal 300-3400Hz, dan Kontrol Pro Lengkap.
               </p>
             </div>
           </div>
@@ -600,14 +795,64 @@ export function LyricMotionView({ onBack, onShowToast }) {
             </div>
           </div>
         </div>
+
+        {/* Collapsible Feature & Workflow Guide */}
+        <div className="border-t-2 border-slate-200 pt-2.5">
+          <button
+            type="button"
+            onClick={() => setGuideOpen((o) => !o)}
+            className="w-full min-h-[44px] px-3 py-2 bg-slate-50 hover:bg-slate-100 border-2 border-black rounded-xl text-xs font-black text-slate-900 flex items-center justify-between gap-2"
+          >
+            <span className="inline-flex items-center gap-2">
+              <HelpCircle className="w-4 h-4 text-[#ff7a18]" />
+              Panduan Lengkap Fitur & Cara Kerja (4 Langkah Mudah)
+            </span>
+            {guideOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {guideOpen && (
+            <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
+                <div className="font-black text-slate-900">1. Lirik & Sound Audit</div>
+                <p className="text-slate-700 mt-1 leading-relaxed">
+                  Tulis lirik atau impor .LRC, lalu unggah audio opsional. Sistem otomatis mengecek metadata lagu & vokal 300-3400Hz agar lirik tepat mengikuti penyanyi.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
+                <div className="font-black text-slate-900">2. Arahan Teks / Referensi Video</div>
+                <p className="text-slate-700 mt-1 leading-relaxed">
+                  Ketik keinginan editan (mis. "zoom dekat, glitch halus, merah crimson") atau unggah video referensi code motion untuk menyalin palet & temponya.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
+                <div className="font-black text-slate-900">3. Studio Pro Controls</div>
+                <p className="text-slate-700 mt-1 leading-relaxed">
+                  Atur transisi, layout IDE/Frameless, bentuk kursor, kecepatan ketik, kehalusan pegas kamera 120Hz, ukuran font, hingga teks Terminal Outro.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
+                <div className="font-black text-slate-900">4. Preview & Export HD 1080p</div>
+                <p className="text-slate-700 mt-1 leading-relaxed">
+                  Putar pratinjau langsung di Stage atau layar penuh (F), lalu render video 60 FPS (14 Mbps) siap tonton Full Screen dan download.
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
       </section>
 
-      {/* Main workspace grid */}
+      {/* Main 2-column workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left column: Input Modes + Audio + 6 Cinema Styles */}
+        {/* Left Column */}
         <div className="lg:col-span-7 space-y-5 min-w-0">
-          {/* Dual Mode Tabs */}
+          {/* Card 1: Dual Mode Lyrics & Code Editor */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
+            <OptionFieldHeader
+              title="1. Sumber Lirik & Program Kode"
+              summary="Pilih menulis lirik biasa/.LRC yang otomatis jadi kode puitis, atau sunting JSON/Custom JS secara langsung."
+              detail="Anda juga bisa menyisipkan arahan khusus per baris di depan lirik, contoh: [zoom:1.5, glitch, color:#38bdf8] kalimat lirik."
+            />
+
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -638,7 +883,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
 
             {inputMode === 'lyrics' ? (
               <div className="space-y-3">
-                {/* Song Metadata & Programming Language Row */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
                     <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
@@ -680,7 +924,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 </div>
 
-                {/* Action toolbar */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -715,7 +958,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <button
                     type="button"
                     onClick={handleTapSyncStep}
-                    className="min-h-[44px] px-3 py-2 bg-[#050507] hover:bg-slate-900 text-[#ff7a18] border-2 border-black rounded-lg text-xs font-black inline-flex items-center gap-1.5 shadow-[2px_2px_0px_#000] active:translate-x-[1px] active:translate-y-[1px]"
+                    className="min-h-[44px] px-3 py-2 bg-[#050507] hover:bg-slate-900 text-[#ff7a18] border-2 border-black rounded-lg text-xs font-black inline-flex items-center gap-1.5 shadow-[2px_2px_0px_#000]"
                   >
                     <Timer className="w-3.5 h-3.5" />
                     Tap-Sync ({Math.min(tapCursor + 1, Math.max(1, displayLines.length))}/{Math.max(1, displayLines.length)})
@@ -746,15 +989,14 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 <textarea
                   value={lyricsText}
                   onChange={(e) => setLyricsText(e.target.value)}
-                  rows={8}
+                  rows={7}
                   spellCheck={false}
-                  placeholder="Tempel lirik lagu biasa per baris atau format [00:12.40] Teks lirik..."
+                  placeholder="Tempel lirik per baris, format [00:12.40], atau tag baris opsional seperti [zoom:1.5, glitch] Lirik spesial..."
                   className="w-full p-3.5 bg-slate-50 border-2 border-black rounded-xl font-mono text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-black leading-relaxed"
                 />
 
-                <p className="text-xs text-slate-700 font-medium">
-                  Setiap baris otomatis dikompilasi menjadi sintaks kode ber-syntax-highlight + Terminal Outro di penutup lagu.
-                  Baris kosong di antara bait menjadi jeda komentar ritmis <code className="px-1 bg-slate-200 rounded">// ......</code>.
+                <p className="text-[11px] text-slate-700 font-medium">
+                  Tag baris opsional: tulis <code className="px-1 bg-slate-200 rounded font-bold">[zoom:1.5, glitch, color:#38bdf8]</code> di depan baris untuk efek khusus pada baris itu. Baris kosong otomatis menjadi jeda komentar <code className="px-1 bg-slate-200 rounded">// ......</code>.
                 </p>
               </div>
             ) : (
@@ -817,7 +1059,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <textarea
                     value={codeText}
                     onChange={(e) => setCodeText(e.target.value)}
-                    rows={12}
+                    rows={11}
                     spellCheck={false}
                     className="w-full p-3 bg-transparent font-mono text-xs text-slate-100 focus:outline-none leading-[1.6] overflow-x-auto whitespace-pre"
                   />
@@ -850,11 +1092,176 @@ export function LyricMotionView({ onBack, onShowToast }) {
             )}
           </section>
 
-          {/* Audio + Start Offset + 6 Cinema Styles + Aspect Ratio */}
+          {/* Card 2: NEW Feature 1 - Text Direction */}
+          <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-3">
+            <OptionFieldHeader
+              title="2. Referensi Editan via Teks (Arahan Gaya & Gerak)"
+              summary="Jelaskan gaya video yang Anda mau memakai bahasa sehari-hari untuk langsung mengatur kamera, ketikan, transisi, dan kursor."
+              detail="Contoh: 'awal pelan zoom dekat, pas pertengahan transisi cepat & sedikit glitch, warna aksen merah crimson, kursor garis tipis, font agak besar, penutup terminal error pelan'."
+            />
+
+            <textarea
+              value={directionText}
+              onChange={(e) => setDirectionText(e.target.value)}
+              rows={2}
+              placeholder="Contoh: awal pelan zoom dekat, pas pertengahan transisi cepat & sedikit glitch, warna aksen merah crimson, kursor garis tipis..."
+              className="w-full p-3 bg-slate-50 border-2 border-black rounded-xl text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-black"
+            />
+
+            {/* 6 Quick One-Click Direction Chips */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {TEXT_DIRECTION_CHIPS.map((chip) => {
+                const isSelected = directionText.trim() === chip.prompt.trim();
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setDirectionText(isSelected ? '' : chip.prompt)}
+                    className={`min-h-[44px] p-2 rounded-xl border-2 border-black text-left transition-all ${
+                      isSelected
+                        ? 'bg-[#050507] text-white shadow-[2px_2px_0px_#ff7a18]'
+                        : 'bg-slate-50 hover:bg-slate-100 text-slate-900'
+                    }`}
+                  >
+                    <div className="text-xs font-black flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-[#ff7a18] shrink-0" />
+                      <span className="truncate">{chip.label}</span>
+                    </div>
+                    <div className={`text-[11px] mt-0.5 line-clamp-1 ${isSelected ? 'text-slate-300' : 'text-slate-700'}`}>
+                      {chip.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Active Direction Parameters Summary */}
+            <div className="p-2.5 bg-slate-50 border-2 border-black rounded-xl flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-black uppercase text-slate-800 mr-1">Parameter Aktif:</span>
+              {parsedDirection.activeBadges.map((badge) => (
+                <span
+                  key={badge}
+                  className="px-2 py-0.5 bg-[#050507] text-[#ff7a18] rounded-md text-[11px] font-bold"
+                >
+                  {badge}
+                </span>
+              ))}
+              {directionText && (
+                <button
+                  type="button"
+                  onClick={() => setDirectionText('')}
+                  className="ml-auto text-[11px] font-black text-red-700 hover:underline"
+                >
+                  Reset Arahan Teks
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* Card 3: NEW Feature 2 - Video Reference + Strict Gatekeeper */}
+          <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-3">
+            <OptionFieldHeader
+              title="3. Referensi Editan via Video (Ekstrak Gaya Code Motion)"
+              summary="Unggah contoh video Code/Lyric Motion Graphic. Sistem mengecek 20 frame dan menolak video kamera/vlog biasa secara otomatis."
+              detail="Validasi mengecek keseragaman latar belakang, pola baris teks horizontal, disiplin palet kode, dan koherensi gerakan (wajib >= 62%). Jika lolos, palet warna & tempo editan video tersebut otomatis diterapkan."
+            />
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={videoRefStatus.state === 'analyzing'}
+                onClick={() => videoRefInputRef.current?.click()}
+                className="min-h-[44px] px-3.5 py-2 bg-slate-100 hover:bg-slate-200 border-2 border-black rounded-xl text-xs font-black text-slate-900 inline-flex items-center gap-2"
+              >
+                <Video className="w-4 h-4" />
+                <span>
+                  {videoRefStatus.state === 'analyzing'
+                    ? `Memindai Frame (${videoRefStatus.progress}%)...`
+                    : videoRefStatus.fileName
+                      ? `Ganti Video: ${videoRefStatus.fileName}`
+                      : 'Unggah Video Referensi (.MP4 / .WEBM / .MOV)'}
+                </span>
+              </button>
+              <input
+                ref={videoRefInputRef}
+                type="file"
+                accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleVideoRefUpload(file);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+
+              {videoRefStatus.result && (
+                <button
+                  type="button"
+                  onClick={() => setVideoRefStatus({ state: 'idle', progress: 0, result: null, fileName: '' })}
+                  className="min-h-[44px] px-3 py-2 bg-red-50 hover:bg-red-100 border-2 border-black rounded-xl text-xs font-black text-red-900"
+                >
+                  Reset Gaya Video
+                </button>
+              )}
+            </div>
+
+            {videoRefStatus.result && (
+              <div
+                className={`p-3 rounded-xl border-2 border-black text-xs space-y-2 ${
+                  videoRefStatus.result.passed
+                    ? 'bg-emerald-50 text-emerald-950'
+                    : 'bg-red-50 text-red-950'
+                }`}
+              >
+                <div className="font-black flex items-center gap-2">
+                  {videoRefStatus.result.passed
+                    ? <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                    : <ShieldAlert className="w-4 h-4 text-red-700 shrink-0" />}
+                  <span>{videoRefStatus.result.reason}</span>
+                </div>
+
+                {videoRefStatus.result.metrics && (
+                  <div className="text-[11px] font-mono text-slate-800">
+                    BgUniformity: {Math.round(videoRefStatus.result.metrics.backgroundUniformity * 100)}% •
+                    TextBands: {Math.round(videoRefStatus.result.metrics.horizontalTextBandScore * 100)}% •
+                    Palette: {Math.round(videoRefStatus.result.metrics.paletteDisciplineScore * 100)}% •
+                    Motion: {Math.round(videoRefStatus.result.metrics.motionCoherenceScore * 100)}%
+                  </div>
+                )}
+
+                {videoRefStatus.result.passed && videoRefStatus.result.palette && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <div className="flex items-center gap-1.5">
+                      {[
+                        videoRefStatus.result.palette.bgColor,
+                        videoRefStatus.result.palette.primaryTextColor,
+                        videoRefStatus.result.palette.accentColor1,
+                        videoRefStatus.result.palette.accentColor2
+                      ].map((hex, i) => (
+                        <span
+                          key={`${hex}-${i}`}
+                          title={hex}
+                          style={{ backgroundColor: hex }}
+                          className="w-5 h-5 rounded border border-black inline-block"
+                        />
+                      ))}
+                    </div>
+                    <span className="font-bold">
+                      Tempo: {videoRefStatus.result.dna?.cutCadence} • Kamera: {videoRefStatus.result.dna?.cameraEnergy}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Card 4: Audio + Sound-Lyric Verifier + 6 Cinema Styles */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
-            <h2 className="text-sm sm:text-base font-black text-slate-900 uppercase tracking-wide">
-              Audio (Opsional), Kamera & 6 Gaya Film Kode
-            </h2>
+            <OptionFieldHeader
+              title="4. Audio Track, Verifikasi Vokal & 6 Gaya Film Kode"
+              summary="Audio disinkronkan langsung ke frasa suara manusia (300-3400Hz) dan diverifikasi kecocokannya dengan judul serta kepadatan lirik."
+              detail="Jika Anda mengunggah audio yang tidak cocok (judul ID3/MP4 berbeda jauh, audio tanpa vokal, atau kepadatan suku kata mustahil), sistem otomatis menandai peringatan dan menahan render agar hasil tidak asal-asalan."
+            />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="p-3 bg-slate-50 border-2 border-black rounded-xl space-y-2.5">
@@ -864,10 +1271,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <button
                       type="button"
                       onClick={() => {
+                        setAudioRawBytes(null);
                         setAudioBuffer(null);
                         setAudioFileName('');
                         setStartOffsetInput('00:00');
-                        notify('Audio dihapus, berjalan dalam mode visual sunyi.', 'info');
+                        notify('Audio dihapus, kembali ke mode visual sunyi.', 'info');
                       }}
                       className="text-xs font-bold text-red-700 hover:underline inline-flex items-center gap-1"
                     >
@@ -886,7 +1294,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <Upload className="w-4 h-4 shrink-0" />
                   <span className="truncate">
                     {isDecodingAudio
-                      ? 'Menganalisis BPM...'
+                      ? 'Menganalisis Beat & Vokal...'
                       : audioFileName || 'Pilih .MP3 / .WAV / .M4A / .OGG'}
                   </span>
                 </button>
@@ -943,62 +1351,61 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 ) : (
                   <p className="text-[11px] font-medium text-emerald-950 bg-emerald-100 border border-emerald-400 rounded-md px-2 py-1">
-                    Kecepatan ketik & skala pernapasan kamera tersinkron ke BPM audio.
+                    Vocal-Phrase Auto-Alignment mengikuti masuk-keluarnya vokal penyanyi!
                   </p>
                 )}
               </div>
             </div>
 
-            {/* Aspect Ratio & Auto-Cut Angles toggle */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-              <div>
-                <label className="block text-xs font-black text-slate-900 mb-2">
-                  Aspek Rasio & Resolusi 1080p
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {Object.values(ASPECT_RATIO_PRESETS).map((ratio) => (
-                    <button
-                      key={ratio.id}
-                      type="button"
-                      onClick={() => setAspectRatio(ratio.id)}
-                      className={`min-h-[44px] px-2 py-2 rounded-xl border-2 border-black text-xs font-black transition-all ${
-                        aspectRatio === ratio.id
-                          ? 'bg-[#050507] text-[#ff7a18] shadow-[2px_2px_0px_#000]'
-                          : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
-                      }`}
-                    >
-                      {ratio.shortLabel}
-                    </button>
-                  ))}
+            {/* Sound <-> Lyrics Verification Status Card */}
+            {audioBuffer && (
+              <div
+                className={`p-3 rounded-xl border-2 border-black text-xs space-y-1.5 ${
+                  audioVerification.verified
+                    ? 'bg-emerald-50 text-emerald-950'
+                    : 'bg-red-50 text-red-950'
+                }`}
+              >
+                <div className="font-black flex items-center gap-2">
+                  {audioVerification.verified
+                    ? <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                    : <ShieldAlert className="w-4 h-4 text-red-700 shrink-0" />}
+                  <span>{audioVerification.badgeTitle}</span>
                 </div>
+                <p className="font-medium leading-relaxed">{audioVerification.details}</p>
               </div>
+            )}
 
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setAutoCutAngles((v) => !v)}
-                  className={`w-full min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black flex items-center justify-between gap-2 transition-all ${
-                    autoCutAngles
-                      ? 'bg-[#050507] text-white shadow-[2px_2px_0px_#000]'
-                      : 'bg-slate-100 text-slate-900'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Camera className="w-4 h-4 text-[#ff7a18]" />
-                    Auto-Cut Camera Angles
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-white text-black text-[10px] font-black">
-                    {autoCutAngles ? 'ON' : 'OFF'}
-                  </span>
-                </button>
+            {/* Aspect ratio */}
+            <div>
+              <OptionFieldHeader
+                title="Aspek Rasio & Resolusi Export 1080p"
+                summary="Pilih format vertikal Reels/TikTok (9:16), Feed kotak (1:1), atau YouTube layar lebar (16:9)."
+              />
+              <div className="grid grid-cols-3 gap-2">
+                {Object.values(ASPECT_RATIO_PRESETS).map((ratio) => (
+                  <button
+                    key={ratio.id}
+                    type="button"
+                    onClick={() => setAspectRatio(ratio.id)}
+                    className={`min-h-[44px] px-2 py-2 rounded-xl border-2 border-black text-xs font-black transition-all ${
+                      aspectRatio === ratio.id
+                        ? 'bg-[#050507] text-[#ff7a18] shadow-[2px_2px_0px_#000]'
+                        : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
+                    }`}
+                  >
+                    {ratio.shortLabel}
+                  </button>
+                ))}
               </div>
             </div>
 
             {/* 6 Anti-Slop Cinema Code Styles */}
             <div>
-              <label className="block text-xs font-black text-slate-900 mb-2">
-                6 Variasi Gaya Film Kode (Zero AI Slop)
-              </label>
+              <OptionFieldHeader
+                title="6 Variasi Gaya Film Kode (Zero AI Slop)"
+                summary="Tema warna IDE sinematik yang menentukan tampilan syntax highlighting, warna latar kanvas, dan gaya kursor dasar."
+              />
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {CINEMA_CODE_STYLES.map((style) => {
                   const active = selectedStyle === style.id;
@@ -1030,10 +1437,246 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </div>
             </div>
           </section>
+
+          {/* Card 5: NEW Feature 4 - Kustomisasi Lanjutan (Studio Pro Controls) */}
+          <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
+            <button
+              type="button"
+              onClick={() => setProOpen((o) => !o)}
+              className="w-full min-h-[44px] flex items-center justify-between gap-2 text-left"
+            >
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-[#ff7a18]" />
+                  <span>5. Kustomisasi Lanjutan (Studio Pro Controls)</span>
+                </h2>
+                <p className="text-[11px] font-medium text-slate-700 mt-0.5">
+                  Atur transisi baris, tata letak editor, kursor, fisika pegas kamera, elemen layar, dan isi Terminal Outro sesuka hati.
+                </p>
+              </div>
+              {proOpen ? <ChevronUp className="w-5 h-5 shrink-0" /> : <ChevronDown className="w-5 h-5 shrink-0" />}
+            </button>
+
+            {proOpen && (
+              <div className="space-y-4 pt-2 border-t-2 border-slate-200">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <OptionFieldHeader
+                      title="Gaya Transisi Baris"
+                      summary="Cara perpindahan kamera & teks saat memasuki baris kode baru."
+                      detail="Smooth Camera Glide (pegas mulus), Snap Cut (potongan tegas), Zoom-In Focus (dorong ke baris baru), Glitch Shift (geser kromatik mikro), Vertical Mask (masuk vertikal bergaya Apple Keynote)."
+                    />
+                    <select
+                      value={effectiveStudioOptions.transitionStyle}
+                      onChange={(e) => setProControls((p) => ({ ...p, transitionStyle: e.target.value }))}
+                      className="w-full min-h-[44px] px-3 bg-slate-50 border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      {TRANSITION_STYLE_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <OptionFieldHeader
+                      title="Tata Letak Panggung Kode"
+                      summary="Bingkai IDE penuh atau tampilan tipografi kode tanpa border."
+                      detail="Full IDE menampilkan border jendela & minimap saat zoom-out; Clean Frameless menghilangkan border; Split Diff memberi tanda +/- ala Git; Floating Glass memberi panel transparan modern."
+                    />
+                    <select
+                      value={effectiveStudioOptions.layoutVariant}
+                      onChange={(e) => setProControls((p) => ({ ...p, layoutVariant: e.target.value }))}
+                      className="w-full min-h-[44px] px-3 bg-slate-50 border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      {LAYOUT_VARIANT_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <OptionFieldHeader
+                      title="Gaya Kursor Ketik"
+                      summary="Bentuk penunjuk aktif yang bergerak mengikuti huruf demi huruf."
+                      detail="Amber Block memunculkan kotak blok solid; Thin Bar memberi garis tipis klasik; Underline meletakkan garis bawah; Minimal Pulse berkedip halus."
+                    />
+                    <select
+                      value={effectiveStudioOptions.cursorStyle}
+                      onChange={(e) => setProControls((p) => ({ ...p, cursorStyle: e.target.value }))}
+                      className="w-full min-h-[44px] px-3 bg-slate-50 border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      {CURSOR_STYLE_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <OptionFieldHeader
+                      title="Mode Outro Penutup"
+                      summary="Animasi terminal eksekusi di bagian akhir lagu."
+                      detail="Terminal Error Klasik menjalankan file lalu menampilkan pesan error puitis; Melancholy Trace menambah nuansa lambat; Clean Exit berakhir dengan kode status 0; Silent Fade menghilang tenang."
+                    />
+                    <select
+                      value={effectiveStudioOptions.outroStyle}
+                      onChange={(e) => setProControls((p) => ({ ...p, outroStyle: e.target.value }))}
+                      className="w-full min-h-[44px] px-3 bg-slate-50 border-2 border-black rounded-xl text-xs font-bold text-slate-900"
+                    >
+                      {OUTRO_STYLE_OPTIONS.map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Sliders */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
+                    <OptionFieldHeader
+                      title={`Kecepatan Ketik (${Number(effectiveStudioOptions.typingSpeedMultiplier).toFixed(2)}x)`}
+                      summary="Mempercepat atau memperlambat ketikan karakter di dalam durasi tiap baris."
+                    />
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2.0"
+                      step="0.05"
+                      value={effectiveStudioOptions.typingSpeedMultiplier}
+                      onChange={(e) => setProControls((p) => ({ ...p, typingSpeedMultiplier: Number(e.target.value) }))}
+                      className="w-full accent-black cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
+                    <OptionFieldHeader
+                      title={`Kehalusan Pegas Kamera (${Math.round(effectiveStudioOptions.cameraSmoothness * 100)}%)`}
+                      summary="Nilai rendah membuat kamera sigap mengikuti beat; nilai tinggi memberi luncuran sinematik lambat."
+                    />
+                    <input
+                      type="range"
+                      min="0.15"
+                      max="0.90"
+                      step="0.05"
+                      value={effectiveStudioOptions.cameraSmoothness}
+                      onChange={(e) => setProControls((p) => ({ ...p, cameraSmoothness: Number(e.target.value) }))}
+                      className="w-full accent-black cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
+                    <OptionFieldHeader
+                      title={`Skala Ukuran Font (${Number(effectiveStudioOptions.fontScale).toFixed(2)}x)`}
+                      summary="Mengatur ukuran huruf kode tanpa mengorbankan ketajaman resolusi 1080p."
+                    />
+                    <input
+                      type="range"
+                      min="0.80"
+                      max="1.40"
+                      step="0.05"
+                      value={effectiveStudioOptions.fontScale}
+                      onChange={(e) => setProControls((p) => ({ ...p, fontScale: Number(e.target.value) }))}
+                      className="w-full accent-black cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
+                    <OptionFieldHeader
+                      title={`Beat Zoom & Glow Kursor (${Math.round(effectiveStudioOptions.beatZoomStrength * 100)}% / ${Math.round(effectiveStudioOptions.cursorGlowIntensity * 100)}%)`}
+                      summary="Mengatur denyut zoom kecil saat bass masuk serta seberapa terang cahaya lokal di sekitar kursor."
+                    />
+                    <div className="space-y-1.5">
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        aria-label="Intensitas Beat Zoom"
+                        value={effectiveStudioOptions.beatZoomStrength}
+                        onChange={(e) => setProControls((p) => ({ ...p, beatZoomStrength: Number(e.target.value) }))}
+                        className="w-full accent-black cursor-pointer"
+                      />
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        aria-label="Intensitas Glow Kursor"
+                        value={effectiveStudioOptions.cursorGlowIntensity}
+                        onChange={(e) => setProControls((p) => ({ ...p, cursorGlowIntensity: Number(e.target.value) }))}
+                        className="w-full accent-black cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Element Toggles */}
+                <div>
+                  <OptionFieldHeader
+                    title="Elemen Visual Layar"
+                    summary="Nyalakan atau matikan komponen detail di atas panggung IDE."
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { key: 'showLineNumbers', label: 'Nomor Baris', val: effectiveStudioOptions.showLineNumbers },
+                      { key: 'showMinimap', label: 'Minimap Kanan', val: effectiveStudioOptions.showMinimap },
+                      { key: 'showTerminalOutro', label: 'Panel Terminal Outro', val: effectiveStudioOptions.showTerminalOutro },
+                      { key: 'filmGrain', label: 'Film Grain Halus', val: effectiveStudioOptions.filmGrain },
+                      { key: 'autoCutAngles', label: 'Auto-Dynamic Camera Cuts', val: effectiveStudioOptions.autoCutAngles }
+                    ].map((tgl) => (
+                      <button
+                        key={tgl.key}
+                        type="button"
+                        onClick={() => setProControls((p) => ({ ...p, [tgl.key]: !tgl.val }))}
+                        className={`min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black transition-all ${
+                          tgl.val
+                            ? 'bg-[#050507] text-[#ff7a18]'
+                            : 'bg-slate-100 text-slate-800'
+                        }`}
+                      >
+                        {tgl.val ? 'ON • ' : 'OFF • '}
+                        {tgl.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Terminal Outro Customization */}
+                <div className="p-3 bg-slate-50 border-2 border-black rounded-xl space-y-2.5">
+                  <OptionFieldHeader
+                    title="Kustomisasi Terminal Outro (Opsional)"
+                    summary="Ubah nama file virtual serta pesan error atau komentar terakhir pada terminal penutup."
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={proControls.customFileName}
+                      onChange={(e) => setProControls((p) => ({ ...p, customFileName: e.target.value }))}
+                      placeholder="Nama file (mis. senja.js)"
+                      className="min-h-[44px] px-3 bg-white border-2 border-black rounded-lg text-xs font-mono font-bold text-slate-900"
+                    />
+                    <input
+                      type="text"
+                      value={proControls.customErrorMessage}
+                      onChange={(e) => setProControls((p) => ({ ...p, customErrorMessage: e.target.value }))}
+                      placeholder="Pesan output/error custom"
+                      className="min-h-[44px] px-3 bg-white border-2 border-black rounded-lg text-xs font-mono font-bold text-slate-900"
+                    />
+                    <input
+                      type="text"
+                      value={proControls.customFinalComment}
+                      onChange={(e) => setProControls((p) => ({ ...p, customFinalComment: e.target.value }))}
+                      placeholder="Komentar akhir (mis. // selalu)"
+                      className="min-h-[44px] px-3 bg-white border-2 border-black rounded-lg text-xs font-mono font-bold text-slate-900"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
         </div>
 
-        {/* Right column: Live Stage Preview + Transport + 1080p Exporter */}
-        <div className="lg:col-span-5 space-y-5 min-w-0">
+        {/* Right Column: Live Stage Preview + Transport + 1080p Exporter */}
+        <div className="lg:col-span-5 space-y-5 min-w-0 lg:sticky lg:top-4">
           <section
             onDragOver={(e) => {
               e.preventDefault();
@@ -1073,12 +1716,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
               {isDragOverStage && (
                 <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center text-white p-4 text-center">
                   <Upload className="w-8 h-8 text-[#ff7a18] mb-2" />
-                  <p className="text-sm font-black">Lepas audio untuk sinkron otomatis dengan Film Kode</p>
+                  <p className="text-sm font-black">Lepas audio untuk audit vokal & sinkron Film Kode</p>
                 </div>
               )}
             </div>
 
-            {/* Scrubber */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-800">
                 <span>{formatSecToMMSS(currentTime)}</span>
@@ -1101,7 +1743,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 className="w-full accent-black cursor-pointer"
               />
 
-              {/* Responsive 4-button transport grid (unobstructed on 360px-430px phones) */}
               <div className="grid grid-cols-4 gap-2">
                 <button
                   type="button"
@@ -1148,20 +1789,28 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </div>
 
               <p className="text-[11px] font-medium text-slate-600 text-center">
-                Pintasan keyboard: Spasi (Play/Pause), Panah Kiri/Kanan (+/- 5d), R (Reset), F (Fullscreen)
+                Pintasan: Spasi (Play/Pause), Panah Kiri/Kanan (+/- 5d), R (Reset), F (Fullscreen)
               </p>
             </div>
 
-            {/* Export 1080p Action */}
             <div className="pt-1 space-y-2">
               {!isExporting ? (
                 <button
                   type="button"
+                  disabled={isAudioRejected}
                   onClick={handleGenerateVideo1080p}
-                  className="w-full min-h-[48px] px-4 py-3 bg-[#050507] hover:bg-slate-900 text-[#ff7a18] border-2 border-black rounded-xl text-sm font-black flex items-center justify-center gap-2 shadow-[4px_4px_0px_#ff7a18] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none transition-all"
+                  className={`w-full min-h-[48px] px-4 py-3 border-2 border-black rounded-xl text-sm font-black flex items-center justify-center gap-2 transition-all ${
+                    isAudioRejected
+                      ? 'bg-red-100 text-red-900 cursor-not-allowed opacity-85'
+                      : 'bg-[#050507] hover:bg-slate-900 text-[#ff7a18] shadow-[4px_4px_0px_#ff7a18] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none'
+                  }`}
                 >
                   <Film className="w-5 h-5" />
-                  <span>Generate Video HD 1080p ({aspectSpec.width}x{aspectSpec.height})</span>
+                  <span>
+                    {isAudioRejected
+                      ? 'Perbaiki Kecocokan Audio & Lirik Dulu'
+                      : `Generate Video HD 1080p (${aspectSpec.width}x${aspectSpec.height})`}
+                  </span>
                 </button>
               ) : (
                 <div className="p-3 bg-[#050507] text-white border-2 border-black rounded-xl space-y-2.5">
@@ -1187,7 +1836,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
             </div>
           </section>
 
-          {/* Pre-Download Result Card */}
           {exportResult && (
             <section className="bg-white border-2 border-black rounded-2xl p-4 shadow-[4px_4px_0px_#000] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1234,7 +1882,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
         </div>
       </div>
 
-      {/* Modal: Stage Fullscreen */}
+      {/* Modals */}
       {stageModalOpen && (
         <div
           role="dialog"
@@ -1265,7 +1913,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
         </div>
       )}
 
-      {/* Modal Fallback: Full Viewport Black Overlay Video */}
       {videoModalOpen && exportResult && (
         <div
           role="dialog"
@@ -1292,7 +1939,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
         </div>
       )}
 
-      {/* Modal: SKILL.md Spec Viewer & Downloader */}
       {skillModalOpen && (
         <div
           role="dialog"

@@ -286,11 +286,11 @@ export const TOOLS_CATALOG_DATA = [
     "category": "creative",
     "iconKey": "Code2",
     "defaultName": "Kinetic Lyric Studio",
-    "defaultDesc": "Film kode sinematik 1080p 60FPS dari lirik lagu atau .LRC dengan syntax highlighting, kamera pegas 120Hz, dan Terminal Outro.",
+    "defaultDesc": "Film kode sinematik 1080p 60FPS dari lirik/.LRC + Arahan Teks, Ekstrak Gaya Video Referensi, Verifikasi Vokal, & Kontrol Pro.",
     "defaultTag": "CODE FILM 1080P",
     "staticTag": true,
-    "botSummary": "Studio pembuat film kode lirik sinematik (Code-as-Lyrics IDE Film) 1080p 60FPS dari lirik lagu biasa, file .LRC, atau JSON/Custom JS dengan kamera pegas 120Hz, 6 gaya editor bebas slop, dan Terminal Outro otomatis.",
-    "howToUse": "Masukkan judul, artis, bahasa kode (JS/Python/Rust/C++), dan lirik lagu atau file .LRC, opsional tambahkan audio dengan Start Offset (MM:SS), pilih salah satu dari 6 gaya film kode, lalu klik Generate Video HD 1080p.",
+    "botSummary": "Studio film kode lirik sinematik 1080p 60FPS dengan 6 gaya IDE bebas slop, pembuat gaya otomatis dari arahan teks bebas, ekstraktor palet & tempo dari video referensi (dengan filter anti-video-non-kode), verifikasi kecocokan sound+lirik via metadata ID3 & deteksi vokal 300-3400Hz, serta panel kustomisasi pro lengkap.",
+    "howToUse": "Masukkan judul, artis, bahasa kode, dan lirik/.LRC, unggah sound opsional untuk auto-verifikasi & sinkron vokal, atur arahan gerak via Teks atau Video Referensi dan Panel Pro, tinjau Live Stage atau Fullscreen, lalu klik Generate Video HD 1080p.",
     "keywords": [
       "lyric motion", "kinetic typography", "video lirik", "lrc", "motion graphic", "kode lirik", "1080p", "bpm sync", "custom js", "choreography"
     ]

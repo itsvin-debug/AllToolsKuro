@@ -68,6 +68,7 @@ export async function exportKineticVideo1080p({
   audioAnalysis = null,
   startOffsetSec = 0,
   customRenderFn = null,
+  studioOptions = {},
   signal = null,
   onProgress = null,
   onRuntimeError = null
@@ -237,6 +238,7 @@ export async function exportKineticVideo1080p({
       preset,
       audio: initialAudio,
       customRenderFn,
+      studioOptions,
       onRuntimeError
     });
 
@@ -271,6 +273,7 @@ export async function exportKineticVideo1080p({
         preset,
         audio,
         customRenderFn,
+        studioOptions,
         onRuntimeError
       });
 

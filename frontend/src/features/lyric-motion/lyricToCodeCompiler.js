@@ -1,5 +1,6 @@
 import { clamp, lerp, smoothstep, easeOutExpo, easeInQuart, easeOutBack, springAt } from './motionPhysics.js';
 import { SKILL_CAMERA_CONFIG } from './skillConfig.js';
+import { parseInlineLineDirectives } from './textDirectionEngine.js';
 
 export const SUPPORTED_CODE_LANGUAGES = [
   { id: 'javascript', label: 'JavaScript (.js)', ext: 'js', runner: 'node' },
@@ -11,7 +12,39 @@ export const SUPPORTED_CODE_LANGUAGES = [
 
 const LANG_META = Object.fromEntries(SUPPORTED_CODE_LANGUAGES.map((l) => [l.id, l]));
 
-function slugifyFileName(title, langId = 'javascript') {
+const POETIC_FALLBACK_POOL = [
+  'pulse', 'midnight', 'echo', 'horizon', 'drift', 'memory', 'signal', 'amber'
+];
+
+// Reserved syntax keywords + common English/Indonesian function words excluded from variable/module identifiers.
+const IDENTIFIER_STOPWORDS = new Set([
+  // Programming keywords
+  'if', 'else', 'elif', 'return', 'const', 'let', 'var', 'await', 'async', 'import', 'from', 'export',
+  'default', 'function', 'class', 'def', 'fn', 'try', 'catch', 'except', 'throw', 'raise', 'new', 'auto',
+  'int', 'void', 'switch', 'case', 'match', 'break', 'continue', 'while', 'for', 'in', 'of', 'with',
+  'use', 'pub', 'struct', 'impl', 'true', 'false', 'null', 'none', 'undefined', 'yield', 'then',
+  // Common English stopwords
+  'the', 'and', 'or', 'but', 'nor', 'so', 'yet', 'a', 'an', 'to', 'at', 'by', 'on', 'off', 'up', 'out',
+  'as', 'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'can', 'could', 'will', 'would', 'shall', 'should', 'may', 'might', 'must', 'you', 'your', 'yours',
+  'we', 'our', 'they', 'them', 'their', 'he', 'she', 'it', 'its', 'his', 'her', 'me', 'my', 'mine',
+  'this', 'that', 'these', 'those', 'there', 'here', 'where', 'when', 'while', 'what', 'which', 'who',
+  'whom', 'whose', 'why', 'how', 'all', 'each', 'every', 'any', 'some', 'no', 'not', 'only', 'just',
+  'even', 'still', 'ever', 'never', 'always', 'into', 'onto', 'upon', 'about', 'around', 'through',
+  'before', 'after', 'until', 'very', 'too', 'more', 'most', 'than',
+  // Common Indonesian stopwords
+  'yang', 'dan', 'atau', 'ini', 'itu', 'di', 'ke', 'dari', 'pada', 'untuk', 'buat', 'dengan', 'sama',
+  'akan', 'bisa', 'dapat', 'sudah', 'telah', 'belum', 'tidak', 'tak', 'bukan', 'jangan', 'saat', 'ketika',
+  'bila', 'jika', 'kalau', 'dalam', 'luar', 'atas', 'bawah', 'antara', 'serta', 'karena', 'sebab', 'agar',
+  'supaya', 'aku', 'ku', 'kamu', 'kau', 'mu', 'dia', 'ia', 'nya', 'kita', 'kami', 'kalian', 'mereka',
+  'ada', 'tiada', 'selalu', 'masih', 'hanya', 'cuma', 'saja', 'lagi', 'juga', 'pun', 'lah', 'kah'
+]);
+
+function slugifyFileName(title, langId = 'javascript', customFileName = '') {
+  const manual = String(customFileName || '').trim();
+  if (manual) {
+    return manual.replace(/[^a-zA-Z0-9._-]/g, '_');
+  }
   const clean = String(title || 'heart')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
@@ -20,19 +53,20 @@ function slugifyFileName(title, langId = 'javascript') {
   return `${clean}.${ext}`;
 }
 
-function toIdentifier(word, fallback = 'memory') {
+export function sanitizeIdentifier(word, fallback = 'memory') {
   const cleaned = String(word || '')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9_]/g, '');
-  if (!cleaned) return fallback;
+  if (!cleaned || IDENTIFIER_STOPWORDS.has(cleaned) || cleaned.length < 2) {
+    return fallback;
+  }
   if (/^[0-9]/.test(cleaned)) return `_${cleaned}`;
-  const reserved = new Set(['if', 'else', 'return', 'const', 'let', 'var', 'await', 'async', 'import', 'from', 'for', 'while', 'class', 'def', 'fn', 'try', 'catch', 'throw', 'new', 'auto', 'int']);
-  return reserved.has(cleaned) ? `${cleaned}_val` : cleaned;
+  return cleaned;
 }
 
-function splitCleanWords(text) {
+function splitRawWords(text) {
   return String(text || '')
     .trim()
     .split(/\s+/)
@@ -40,19 +74,48 @@ function splitCleanWords(text) {
     .filter(Boolean);
 }
 
-function pickPoeticKeywords(cues, songTitle) {
-  const allWords = [];
-  for (const c of cues) {
-    for (const w of splitCleanWords(c.text)) {
-      const id = toIdentifier(w, '');
-      if (id.length >= 4) allWords.push(id);
+/**
+ * Extracts meaningful non-stopword poetic words from a lyric line, never returning keywords like `if_val`.
+ */
+export function pickMeaningfulWords(text, seedOffset = 0) {
+  const raw = splitRawWords(text);
+  const meaningful = [];
+  for (const w of raw) {
+    const id = sanitizeIdentifier(w, '');
+    if (id && id.length >= 3 && !meaningful.includes(id)) {
+      meaningful.push(id);
     }
   }
-  const titleWords = splitCleanWords(songTitle).map((w) => toIdentifier(w, '')).filter(Boolean);
-  const first = titleWords[0] || allWords[0] || 'pulse';
-  const second = allWords.find((w) => w !== first) || 'midnight';
-  const ending = allWords[allWords.length - 1] || 'forever';
-  return { first, second, ending };
+
+  const fb0 = POETIC_FALLBACK_POOL[seedOffset % POETIC_FALLBACK_POOL.length];
+  const fb1 = POETIC_FALLBACK_POOL[(seedOffset + 2) % POETIC_FALLBACK_POOL.length];
+  const fb2 = POETIC_FALLBACK_POOL[(seedOffset + 4) % POETIC_FALLBACK_POOL.length];
+
+  const first = meaningful[0] || fb0;
+  const second = meaningful[1] || (first !== fb1 ? fb1 : fb2);
+  const last = meaningful[meaningful.length - 1] || (second !== fb2 ? fb2 : fb0);
+  return { raw, meaningful, first, second, last };
+}
+
+function pickPoeticImportPair(cues, songTitle, languageSeed = 0) {
+  const freq = new Map();
+  for (const cue of cues) {
+    const clean = parseInlineLineDirectives(cue.text).cleanText;
+    const { meaningful } = pickMeaningfulWords(clean, 0);
+    for (const word of meaningful) {
+      freq.set(word, (freq.get(word) || 0) + 1);
+    }
+  }
+
+  const sorted = Array.from(freq.entries())
+    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
+    .map((e) => e[0]);
+
+  const titleWords = pickMeaningfulWords(songTitle, languageSeed).meaningful;
+  const symbol = titleWords[0] || sorted[0] || 'pulse';
+  const moduleName = sorted.find((w) => w !== symbol) || titleWords[1] || 'midnight';
+  const endingKey = titleWords[0] || sorted[sorted.length - 1] || 'forever';
+  return { symbol, moduleName, endingKey };
 }
 
 function flattenTokensText(tokens) {
@@ -63,45 +126,44 @@ function buildCommentPrefix(langId) {
   return langId === 'python' ? '#' : '//';
 }
 
-function buildPatternTokens(words, rawText, langId, patternIdx) {
-  const w0 = toIdentifier(words[0], 'moment');
-  const w1 = toIdentifier(words[1], 'linger');
-  const wLast = toIdentifier(words[words.length - 1], 'fade');
-  const midSlice = words.length > 2 ? words.slice(1, words.length - 1).join(' ') : (words[1] || rawText);
-  const restSlice = words.length > 2 ? words.slice(2).join(' ') : (words.slice(1).join(' ') || rawText);
-  const safeMid = String(midSlice || w1).replace(/"/g, "'");
-  const safeRest = String(restSlice || rawText).replace(/"/g, "'");
+function buildSyntaxLineTokens(rawWords, rawText, langId, patternIdx, lineIdx) {
+  const { raw, first, second, last } = pickMeaningfulWords(rawText, lineIdx);
+  const safeMid = String(
+    raw.length > 2 ? raw.slice(1, raw.length - 1).join(' ') : (raw[1] || rawText)
+  ).replace(/"/g, "'");
+  const safeRest = String(
+    raw.length > 2 ? raw.slice(2).join(' ') : (raw.slice(1).join(' ') || rawText)
+  ).replace(/"/g, "'");
   const safeFull = String(rawText || '').replace(/"/g, "'");
-  const pType = patternIdx % 5;
+  const pType = patternIdx % 8;
 
   if (langId === 'python') {
     if (pType === 0) {
       return [
         { text: 'if', type: 'keyword' },
-        { text: ' ', type: 'punct' },
-        { text: w0, type: 'ident' },
-        { text: ' == ', type: 'operator' },
+        { text: ` ${first} `, type: 'ident' },
+        { text: '== ', type: 'operator' },
         { text: `"${safeMid}"`, type: 'string' },
         { text: ': ', type: 'punct' },
         { text: 'return', type: 'keyword' },
-        { text: ` ${wLast}`, type: 'ident' }
+        { text: ` ${last}`, type: 'ident' }
       ];
     }
     if (pType === 1) {
       return [
-        { text: w0, type: 'ident' },
+        { text: first, type: 'ident' },
         { text: ' = ', type: 'operator' },
         { text: 'await', type: 'keyword' },
-        { text: ` ${w1}(`, type: 'fn' },
+        { text: ` ${second}(`, type: 'fn' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ')', type: 'punct' }
       ];
     }
     if (pType === 2) {
       return [
-        { text: w0, type: 'ident' },
+        { text: first, type: 'ident' },
         { text: '.', type: 'punct' },
-        { text: w1, type: 'fn' },
+        { text: second, type: 'fn' },
         { text: '(', type: 'punct' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ')', type: 'punct' }
@@ -109,16 +171,38 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     }
     if (pType === 3) {
       return [
-        { text: 'def', type: 'keyword' },
-        { text: ` ${w0}_${w1}(`, type: 'fn' },
+        { text: 'async def', type: 'keyword' },
+        { text: ` ${first}_${second}(): `, type: 'fn' },
+        { text: 'return', type: 'keyword' },
+        { text: ` "${safeMid}"`, type: 'string' }
+      ];
+    }
+    if (pType === 4) {
+      return [
+        { text: 'raise', type: 'keyword' },
+        { text: ' RuntimeError(', type: 'type' },
+        { text: `"${safeFull}"`, type: 'string' },
+        { text: ')', type: 'punct' }
+      ];
+    }
+    if (pType === 5) {
+      return [
+        { text: 'match', type: 'keyword' },
+        { text: ` ${first}: case `, type: 'ident' },
         { text: `"${safeMid}"`, type: 'string' },
-        { text: '): ', type: 'punct' },
-        { text: `# ${wLast}`, type: 'comment' }
+        { text: ` => ${last}`, type: 'ident' }
+      ];
+    }
+    if (pType === 6) {
+      return [
+        { text: 'class', type: 'keyword' },
+        { text: ` ${first[0].toUpperCase()}${first.slice(1)}: `, type: 'type' },
+        { text: `echo = "${safeRest}"`, type: 'string' }
       ];
     }
     return [
-      { text: 'raise', type: 'keyword' },
-      { text: ' RuntimeError(', type: 'type' },
+      { text: 'yield from', type: 'keyword' },
+      { text: ` ${second}(`, type: 'fn' },
       { text: `"${safeFull}"`, type: 'string' },
       { text: ')', type: 'punct' }
     ];
@@ -128,20 +212,18 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     if (pType === 0) {
       return [
         { text: 'if', type: 'keyword' },
-        { text: ' ', type: 'punct' },
-        { text: w0, type: 'ident' },
-        { text: ' == ', type: 'operator' },
+        { text: ` ${first} == `, type: 'ident' },
         { text: `"${safeMid}"`, type: 'string' },
         { text: ' { ', type: 'punct' },
         { text: 'return', type: 'keyword' },
-        { text: ` ${wLast}; }`, type: 'ident' }
+        { text: ` ${last}; }`, type: 'ident' }
       ];
     }
     if (pType === 1) {
       return [
         { text: 'let', type: 'keyword' },
-        { text: ` ${w0} = `, type: 'ident' },
-        { text: w1, type: 'fn' },
+        { text: ` ${first} = `, type: 'ident' },
+        { text: second, type: 'fn' },
         { text: '(', type: 'punct' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ').', type: 'punct' },
@@ -151,9 +233,9 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     }
     if (pType === 2) {
       return [
-        { text: w0, type: 'ident' },
+        { text: first, type: 'ident' },
         { text: '.', type: 'punct' },
-        { text: w1, type: 'fn' },
+        { text: second, type: 'fn' },
         { text: '(', type: 'punct' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ');', type: 'punct' }
@@ -161,9 +243,17 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     }
     if (pType === 3) {
       return [
-        { text: 'fn', type: 'keyword' },
-        { text: ` ${w0}_${w1}() { `, type: 'fn' },
+        { text: 'async fn', type: 'keyword' },
+        { text: ` ${first}_${second}() { `, type: 'fn' },
         { text: `"${safeFull}"`, type: 'string' },
+        { text: ' }', type: 'punct' }
+      ];
+    }
+    if (pType === 4) {
+      return [
+        { text: 'match', type: 'keyword' },
+        { text: ` ${first} { _ => `, type: 'ident' },
+        { text: `"${safeRest}"`, type: 'string' },
         { text: ' }', type: 'punct' }
       ];
     }
@@ -179,20 +269,18 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     if (pType === 0) {
       return [
         { text: 'if', type: 'keyword' },
-        { text: ' (', type: 'punct' },
-        { text: w0, type: 'ident' },
-        { text: ' == ', type: 'operator' },
+        { text: ` (${first} == `, type: 'ident' },
         { text: `"${safeMid}"`, type: 'string' },
         { text: ') ', type: 'punct' },
         { text: 'return', type: 'keyword' },
-        { text: ` ${wLast};`, type: 'ident' }
+        { text: ` ${last};`, type: 'ident' }
       ];
     }
     if (pType === 1) {
       return [
         { text: 'auto', type: 'keyword' },
-        { text: ` ${w0} = `, type: 'ident' },
-        { text: w1, type: 'fn' },
+        { text: ` ${first} = `, type: 'ident' },
+        { text: second, type: 'fn' },
         { text: '(', type: 'punct' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ');', type: 'punct' }
@@ -200,9 +288,9 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     }
     if (pType === 2) {
       return [
-        { text: w0, type: 'ident' },
+        { text: first, type: 'ident' },
         { text: '.', type: 'punct' },
-        { text: w1, type: 'fn' },
+        { text: second, type: 'fn' },
         { text: '(', type: 'punct' },
         { text: `"${safeRest}"`, type: 'string' },
         { text: ');', type: 'punct' }
@@ -210,10 +298,10 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     }
     if (pType === 3) {
       return [
-        { text: 'void', type: 'keyword' },
-        { text: ` ${w0}_${w1}() { `, type: 'fn' },
+        { text: 'struct', type: 'keyword' },
+        { text: ` ${first} { string s = `, type: 'type' },
         { text: `"${safeFull}"`, type: 'string' },
-        { text: '; }', type: 'punct' }
+        { text: '; };', type: 'punct' }
       ];
     }
     return [
@@ -224,35 +312,35 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
     ];
   }
 
-  // JavaScript / TypeScript expressive grammar
+  // JavaScript / TypeScript expressive grammar with 8 rotating patterns
   if (pType === 0) {
     return [
       { text: 'if', type: 'keyword' },
       { text: ' ( ', type: 'punct' },
-      { text: w0, type: 'ident' },
+      { text: first, type: 'ident' },
       { text: ' === ', type: 'operator' },
       { text: `"${safeMid}"`, type: 'string' },
       { text: ' ) ', type: 'punct' },
       { text: 'return', type: 'keyword' },
-      { text: ` ${wLast};`, type: 'ident' }
+      { text: ` ${last};`, type: 'ident' }
     ];
   }
   if (pType === 1) {
     return [
       { text: 'const', type: 'keyword' },
-      { text: ` ${w0} `, type: 'ident' },
+      { text: ` ${first} `, type: 'ident' },
       { text: '=', type: 'operator' },
       { text: ' await', type: 'keyword' },
-      { text: ` ${w1}( `, type: 'fn' },
+      { text: ` ${second}( `, type: 'fn' },
       { text: `"${safeRest}"`, type: 'string' },
       { text: ' );', type: 'punct' }
     ];
   }
   if (pType === 2) {
     return [
-      { text: w0, type: 'ident' },
+      { text: first, type: 'ident' },
       { text: '.', type: 'punct' },
-      { text: w1, type: 'fn' },
+      { text: second, type: 'fn' },
       { text: '( ', type: 'punct' },
       { text: `"${safeRest}"`, type: 'string' },
       { text: ' );', type: 'punct' }
@@ -260,12 +348,39 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
   }
   if (pType === 3) {
     return [
-      { text: `${w0}_${w1}`, type: 'fn' },
-      { text: '( ', type: 'punct' },
-      { text: `"${safeMid}"`, type: 'string' },
-      { text: ' ) { ', type: 'punct' },
-      { text: wLast, type: 'ident' },
-      { text: ' }', type: 'punct' }
+      { text: 'async function', type: 'keyword' },
+      { text: ` ${first}_${second}() { `, type: 'fn' },
+      { text: 'return', type: 'keyword' },
+      { text: ` "${safeMid}"; }`, type: 'string' }
+    ];
+  }
+  if (pType === 4) {
+    return [
+      { text: 'await Promise.all', type: 'keyword' },
+      { text: '([ ', type: 'punct' },
+      { text: first, type: 'fn' },
+      { text: `("${safeMid}"), `, type: 'string' },
+      { text: `${last}() ]);`, type: 'ident' }
+    ];
+  }
+  if (pType === 5) {
+    return [
+      { text: 'switch', type: 'keyword' },
+      { text: ` ( ${first} ) { `, type: 'ident' },
+      { text: 'case', type: 'keyword' },
+      { text: ` "${safeMid}": `, type: 'string' },
+      { text: 'return', type: 'keyword' },
+      { text: ` ${last}; }`, type: 'ident' }
+    ];
+  }
+  if (pType === 6) {
+    return [
+      { text: first, type: 'ident' },
+      { text: '.', type: 'punct' },
+      { text: 'then', type: 'fn' },
+      { text: `((${second}) => `, type: 'punct' },
+      { text: `"${safeRest}"`, type: 'string' },
+      { text: ');', type: 'punct' }
     ];
   }
   return [
@@ -278,36 +393,36 @@ function buildPatternTokens(words, rawText, langId, patternIdx) {
   ];
 }
 
-function buildImportTokens(langId, firstWord, secondWord) {
+function buildImportTokens(langId, symbolWord, moduleWord) {
   if (langId === 'python') {
     return [
       { text: 'from', type: 'keyword' },
-      { text: ` ${secondWord} `, type: 'ident' },
+      { text: ` ${moduleWord} `, type: 'ident' },
       { text: 'import', type: 'keyword' },
-      { text: ` ${firstWord}`, type: 'ident' }
+      { text: ` ${symbolWord}`, type: 'ident' }
     ];
   }
   if (langId === 'rust') {
     return [
       { text: 'use', type: 'keyword' },
-      { text: ` ${secondWord}::`, type: 'ident' },
-      { text: firstWord, type: 'fn' },
+      { text: ` ${moduleWord}::`, type: 'ident' },
+      { text: symbolWord, type: 'fn' },
       { text: ';', type: 'punct' }
     ];
   }
   if (langId === 'cpp') {
     return [
       { text: '#include', type: 'keyword' },
-      { text: ` "${secondWord}.hpp"`, type: 'string' }
+      { text: ` "${moduleWord}.hpp"`, type: 'string' }
     ];
   }
   return [
     { text: 'import', type: 'keyword' },
     { text: ' { ', type: 'punct' },
-    { text: firstWord, type: 'ident' },
+    { text: symbolWord, type: 'ident' },
     { text: ' } ', type: 'punct' },
     { text: 'from', type: 'keyword' },
-    { text: ` "./${secondWord}"`, type: 'string' },
+    { text: ` "./${moduleWord}"`, type: 'string' },
     { text: ';', type: 'punct' }
   ];
 }
@@ -343,13 +458,59 @@ function enrichLineMetrics(line, idx) {
 }
 
 /**
- * Computes deterministic organic char reveal progress & age of latest character for micro pop-in.
+ * Aligns untimed cues to real human vocal phrases (`vocalSegments`) so typing tracks the singer.
  */
-export function computeLineTypingProgress(line, timeSec, tempoMultiplier = 1) {
-  if (!line) {
-    return { visibleChars: 0, isTyping: false, typingDone: false, lastCharAgeSec: 1 };
+export function alignCuesWithVocalSegments(cues, vocalSegments, totalDurationSec) {
+  if (!Array.isArray(cues) || cues.length === 0) return cues;
+  if (!Array.isArray(vocalSegments) || vocalSegments.length === 0) return cues;
+
+  const aligned = [];
+  const totalVocDur = vocalSegments.reduce((s, seg) => s + Math.max(0.4, seg.end - seg.start), 0) || 1;
+  const wordWeights = cues.map((c) => Math.max(1, splitRawWords(c.text).length));
+  const totalWords = wordWeights.reduce((a, b) => a + b, 0) || 1;
+
+  // Map word progress cumulatively across the detected vocal segments timeline
+  let wordAcc = 0;
+  for (let i = 0; i < cues.length; i += 1) {
+    const segFractionStart = wordAcc / totalWords;
+    wordAcc += wordWeights[i];
+    const segFractionEnd = wordAcc / totalWords;
+
+    const mapFractionToVocalTime = (frac) => {
+      const targetActive = frac * totalVocDur;
+      let acc = 0;
+      for (const vseg of vocalSegments) {
+        const span = Math.max(0.4, vseg.end - vseg.start);
+        if (acc + span >= targetActive) {
+          return vseg.start + (targetActive - acc);
+        }
+        acc += span;
+      }
+      const last = vocalSegments[vocalSegments.length - 1];
+      return last ? last.end : (totalDurationSec || 14) * 0.86;
+    };
+
+    const start = Math.max(0.4, mapFractionToVocalTime(segFractionStart));
+    const end = Math.max(start + 0.7, mapFractionToVocalTime(segFractionEnd) - 0.08);
+    const prev = aligned[i - 1];
+    const gapBefore = prev ? (start - prev.end >= 1.5) : false;
+
+    aligned.push({
+      ...cues[i],
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      gapBefore: cues[i].gapBefore || gapBefore
+    });
   }
-  if (timeSec < line.start) {
+
+  return aligned;
+}
+
+/**
+ * Deterministic organic char reveal progress & latest glyph age for pop-in micro animation.
+ */
+export function computeLineTypingProgress(line, timeSec, tempoMultiplier = 1, customSpeedScale = 1) {
+  if (!line || timeSec < line.start) {
     return { visibleChars: 0, isTyping: false, typingDone: false, lastCharAgeSec: 1 };
   }
 
@@ -358,13 +519,19 @@ export function computeLineTypingProgress(line, timeSec, tempoMultiplier = 1) {
     return { visibleChars: 0, isTyping: false, typingDone: true, lastCharAgeSec: 1 };
   }
 
+  const speedFactor = clamp((tempoMultiplier || 1) * (customSpeedScale || 1) * (line.speedMultiplier || 1), 0.45, 2.2);
   const cueSpan = Math.max(0.35, line.end - line.start);
-  const typingFillRatio = line.isComment ? 0.9 : clamp(0.82 / clamp(tempoMultiplier, 0.75, 1.35), 0.56, 0.88);
-  const typingDuration = Math.max(0.28, cueSpan * typingFillRatio);
+  const typingFillRatio = line.isComment ? 0.9 : clamp(0.82 / speedFactor, 0.42, 0.9);
+  const typingDuration = Math.max(0.24, cueSpan * typingFillRatio);
   const elapsed = timeSec - line.start;
 
   if (elapsed >= typingDuration) {
-    return { visibleChars: totalChars, isTyping: false, typingDone: true, lastCharAgeSec: elapsed - typingDuration + 0.05 };
+    return {
+      visibleChars: totalChars,
+      isTyping: false,
+      typingDone: true,
+      lastCharAgeSec: elapsed - typingDuration + 0.05
+    };
   }
 
   const targetWeight = (elapsed / typingDuration) * line.charTotalWeight;
@@ -392,30 +559,52 @@ export function computeLineTypingProgress(line, timeSec, tempoMultiplier = 1) {
   };
 }
 
-function buildTerminalOutro({ fileName, language, songTitle, cues, rawWords }) {
+function buildTerminalOutro({
+  fileName,
+  language,
+  songTitle,
+  cues,
+  endingKey,
+  outroStyle = 'terminal-error',
+  customErrorMessage = '',
+  customFinalComment = ''
+}) {
   const runner = LANG_META[language]?.runner || 'node';
-  const cleanTitleWord = toIdentifier(splitCleanWords(songTitle)[0] || rawWords.ending || 'forever', 'forever');
+  const cleanTitleWord = sanitizeIdentifier(pickMeaningfulWords(songTitle, 0).first || endingKey || 'forever', 'forever');
   const lastCue = cues[cues.length - 1];
-  const lastFn = toIdentifier(splitCleanWords(lastCue?.text || 'echo')[0], 'memory');
+  const lastFn = pickMeaningfulWords(lastCue?.text || 'echo', 1).first;
   const command = runner === './' ? `./${fileName.replace(/\.cpp$/, '')}` : `${runner} ${fileName}`;
-  const errorType = language === 'python'
-    ? 'NameError'
-    : language === 'rust'
-      ? 'panic[E0425]'
-      : language === 'cpp'
-        ? 'std::runtime_error'
-        : 'ReferenceError';
+  const errorType = outroStyle === 'clean-exit'
+    ? 'Status 0'
+    : language === 'python'
+      ? 'NameError'
+      : language === 'rust'
+        ? 'panic[E0425]'
+        : language === 'cpp'
+          ? 'std::runtime_error'
+          : 'ReferenceError';
   const commentPrefix = buildCommentPrefix(language);
 
+  const defaultMessage = outroStyle === 'clean-exit'
+    ? `Execution finished: "${songTitle}" resolved cleanly.`
+    : outroStyle === 'melancholy-trace'
+      ? `${cleanTitleWord} faded before returning a value`
+      : `${cleanTitleWord} is not defined`;
+
   return {
+    style: outroStyle,
     command,
     errorType,
-    message: `${cleanTitleWord} is not defined`,
-    stackLines: [
-      `at ${lastFn} (${fileName}:${Math.max(4, cues.length + 3)}:4)`,
-      `at processTicksAndRejections (${fileName}:1:1)`
-    ],
-    finalComment: `${commentPrefix} maybe`
+    message: customErrorMessage.trim() || defaultMessage,
+    stackLines: outroStyle === 'clean-exit'
+      ? [`process exited with code 0 (${fileName})`]
+      : [
+          `at ${lastFn} (${fileName}:${Math.max(4, cues.length + 3)}:4)`,
+          `at processTicksAndRejections (${fileName}:1:1)`
+        ],
+    finalComment: customFinalComment.trim()
+      ? (customFinalComment.trim().startsWith(commentPrefix) ? customFinalComment.trim() : `${commentPrefix} ${customFinalComment.trim()}`)
+      : `${commentPrefix} maybe`
   };
 }
 
@@ -426,22 +615,34 @@ export function compileLyricsToCodeProgram({
   cues = [],
   totalDurationSec = 14,
   songTitle = 'Heart',
-  artist = 'Kuro Studio',
+  artist = 'Midnight Studio',
   language = 'javascript',
-  theme = 'oled-vscode-amber'
+  theme = 'oled-vscode-amber',
+  vocalSegments = null,
+  hasManualTimestamps = false,
+  customFileName = '',
+  customErrorMessage = '',
+  customFinalComment = '',
+  outroStyle = 'terminal-error',
+  syntaxPatternMode = 'auto-rotate'
 } = {}) {
   const safeLang = LANG_META[language] ? language : 'javascript';
-  const fileName = slugifyFileName(songTitle, safeLang);
-  const safeCues = Array.isArray(cues) ? cues : [];
-  const keywords = pickPoeticKeywords(safeCues, songTitle);
+  const fileName = slugifyFileName(songTitle, safeLang, customFileName);
+
+  const rawCues = Array.isArray(cues) ? cues : [];
+  const alignedCues = !hasManualTimestamps && Array.isArray(vocalSegments) && vocalSegments.length > 0
+    ? alignCuesWithVocalSegments(rawCues, vocalSegments, totalDurationSec)
+    : rawCues;
+
+  const { symbol, moduleName, endingKey } = pickPoeticImportPair(alignedCues, songTitle);
   const prefix = buildCommentPrefix(safeLang);
 
   const lines = [];
 
-  // Line 0: Poetic header comment pinned softly at t=0
+  // Line 0: Poetic header comment
   const headerStart = 0;
-  const firstCueStart = safeCues[0]?.start ?? 0.8;
-  const headerEnd = Math.max(0.8, Math.min(1.8, firstCueStart > 0.7 ? firstCueStart - 0.1 : 1.1));
+  const firstCueStart = alignedCues[0]?.start ?? 0.9;
+  const headerEnd = Math.max(0.85, Math.min(1.6, firstCueStart > 0.7 ? firstCueStart - 0.1 : 1.0));
   const headerText = safeLang === 'python'
     ? `# ${fileName} - ${songTitle} · ${artist}`
     : `/** ${fileName} - ${songTitle} · ${artist} */`;
@@ -458,9 +659,9 @@ export function compileLyricsToCodeProgram({
     tokens: [{ text: headerText, type: 'comment' }]
   });
 
-  // Line 1: Import line
-  const importStart = Number((headerEnd * 0.55).toFixed(3));
-  const importEnd = Number((importStart + 1.0).toFixed(3));
+  // Line 1: Meaningful poetic import statement (never `from if_val`)
+  const importStart = Number((headerEnd * 0.52).toFixed(3));
+  const importEnd = Number((importStart + 0.95).toFixed(3));
   lines.push({
     id: 'code_import',
     start: importStart,
@@ -469,25 +670,26 @@ export function compileLyricsToCodeProgram({
     rawLyric: 'import',
     zoomBias: 0.98,
     pauseAfter: 0.1,
-    tokens: buildImportTokens(safeLang, keywords.first, keywords.second)
+    tokens: buildImportTokens(safeLang, symbol, moduleName)
   });
 
-  // Shift cue start baseline cleanly so header + import breathe cleanly without hiding lyric 1
   const lyricAnchorOffset = firstCueStart < 1.25 ? 1.25 - firstCueStart : 0;
 
   let prevEnd = importEnd;
   let patternCursor = 0;
 
-  for (let i = 0; i < safeCues.length; i += 1) {
-    const cue = safeCues[i];
+  for (let i = 0; i < alignedCues.length; i += 1) {
+    const cue = alignedCues[i];
+    const parsedLine = parseInlineLineDirectives(cue.text);
+    const cleanText = parsedLine.cleanText || cue.text;
+
     const start = Number((cue.start + lyricAnchorOffset).toFixed(3));
-    const end = Number(Math.max(start + 0.75, cue.end + lyricAnchorOffset).toFixed(3));
+    const end = Number(Math.max(start + 0.72, cue.end + lyricAnchorOffset).toFixed(3));
     const gap = start - prevEnd;
 
-    // Auto rhythmic pause comment for instrumental breaks (> 1.8s or explicit stanza break >= 1.1s)
-    if (gap >= SKILL_CAMERA_CONFIG.pauseThresholdSec || (cue.gapBefore && gap >= 1.05)) {
+    if (gap >= SKILL_CAMERA_CONFIG.pauseThresholdSec || (cue.gapBefore && gap >= 1.0)) {
       const commentStart = Number((prevEnd + 0.15).toFixed(3));
-      const commentEnd = Number(Math.max(commentStart + 0.6, start - 0.15).toFixed(3));
+      const commentEnd = Number(Math.max(commentStart + 0.55, start - 0.15).toFixed(3));
       lines.push({
         id: `code_pause_${i}`,
         start: commentStart,
@@ -500,19 +702,23 @@ export function compileLyricsToCodeProgram({
       });
     }
 
-    const words = splitCleanWords(cue.text);
-    const chosenPattern = patternCursor % 5;
-    patternCursor += words.length <= 3 ? 2 : 1; // Advance 1 or 2 so adjacent patterns never repeat
+    const fixedPattern = syntaxPatternMode === 'auto-rotate' ? null : Number(syntaxPatternMode);
+    const chosenPattern = Number.isFinite(fixedPattern) ? fixedPattern : (patternCursor % 8);
+    patternCursor += splitRawWords(cleanText).length <= 3 ? 2 : 1;
 
-    const tokens = buildPatternTokens(words, cue.text, safeLang, chosenPattern);
-    const zoomBias = words.length <= 4 ? 1.07 : words.length >= 9 ? 0.94 : 1.0;
+    const tokens = buildSyntaxLineTokens(splitRawWords(cleanText), cleanText, safeLang, chosenPattern, i);
+    const defaultBias = splitRawWords(cleanText).length <= 4 ? 1.07 : splitRawWords(cleanText).length >= 9 ? 0.93 : 1.0;
 
     lines.push({
       id: `code_line_${i + 1}`,
       start,
       end,
-      rawLyric: cue.text,
-      zoomBias,
+      rawLyric: cleanText,
+      zoomBias: parsedLine.zoomOverride || defaultBias,
+      glitchBoost: parsedLine.glitchBoost,
+      lineAccentColor: parsedLine.colorOverride || null,
+      lineTransition: parsedLine.transitionOverride || null,
+      speedMultiplier: parsedLine.speedMultiplier || 1,
       pauseAfter: 0.12,
       tokens
     });
@@ -521,7 +727,9 @@ export function compileLyricsToCodeProgram({
   }
 
   const lastContentEnd = Math.max(prevEnd, totalDurationSec + lyricAnchorOffset);
-  const outroDuration = Math.max(2.6, Math.min(5.2, lastContentEnd * SKILL_CAMERA_CONFIG.outroRatio));
+  const outroDuration = outroStyle === 'silent-fade'
+    ? 2.2
+    : Math.max(2.6, Math.min(5.2, lastContentEnd * SKILL_CAMERA_CONFIG.outroRatio));
   const computedTotalDuration = Number((lastContentEnd + outroDuration).toFixed(3));
 
   const enrichedLines = lines.map(enrichLineMetrics);
@@ -529,8 +737,11 @@ export function compileLyricsToCodeProgram({
     fileName,
     language: safeLang,
     songTitle,
-    cues: safeCues,
-    rawWords: keywords
+    cues: alignedCues,
+    endingKey,
+    outroStyle,
+    customErrorMessage,
+    customFinalComment
   });
 
   return {
@@ -659,7 +870,7 @@ export const PROGRAM_CODE_TEMPLATES = {
     mode: 'js',
     code: `// Custom JS Mode: kontrol penuh kanvas tanpa AI slop, aman dalam sandbox.
 function renderFrame({ ctx, width, height, scale, time, duration, audio, helpers }) {
-  const { clamp, easeOutExpo } = helpers;
+  const { clamp } = helpers;
   ctx.fillStyle = '#050507';
   ctx.fillRect(0, 0, width, height);
 
@@ -790,9 +1001,6 @@ function normalizeJsonProgram(parsed, fallbackTheme = 'oled-vscode-amber') {
   };
 }
 
-/**
- * Compiles either Schema JSON / JSON Cue Array or Sandboxed Custom JS `renderFrame`.
- */
 export function compileChoreographyCode(rawCode, options = {}) {
   const source = String(rawCode ?? '').trim();
   const fallbackTheme = options.theme || 'oled-vscode-amber';

@@ -1,11 +1,11 @@
 ---
 name: kinetic-lyric-motion
-description: Studio motion graphics rules for Kinetic Lyric Studio: Cinematic Code-as-Lyrics IDE Film, deterministic 120Hz spring camera rig, zero-slop palettes, and native 1080p 60fps video export.
+description: Studio motion graphics rules for Kinetic Lyric Studio: Cinematic Code-as-Lyrics IDE Film, deterministic 120Hz spring camera rig, Text Direction engine, Video Reference CV gatekeeper, Audio-Lyric Vocal Alignment, and native 1080p 60fps video export.
 ---
 
 # Kinetic Lyric Studio - Cinematic Code-Lyrics Motion Rules
 
-Rulebook ini menjadi otak langsung bagi runtime web `Kinetic Lyric Studio` (`skillBridge.js`, `lyricToCodeCompiler.js`, `cameraRig.js`, `sceneRenderers.js`, `videoExporter.js`) serta panduan pembuatan JSON koreografi oleh AI eksternal.
+Rulebook ini menjadi otak langsung bagi runtime web `Kinetic Lyric Studio` (`skillConfig.js`, `skillBridge.js`, `lyricToCodeCompiler.js`, `textDirectionEngine.js`, `videoRefAnalyzer.js`, `audioLyricVerifier.js`, `cameraRig.js`, `sceneRenderers.js`, `videoExporter.js`) serta panduan pembuatan JSON koreografi oleh AI eksternal.
 
 ## 1. Blacklist Visual AI Slop (Larangan Keras)
 Seluruh renderer di kanvas 2D WAJIB bebas dari artefak visual AI slop:
@@ -17,76 +17,29 @@ Seluruh renderer di kanvas 2D WAJIB bebas dari artefak visual AI slop:
 
 ## 2. Estetika & 6 Variasi Gaya Film Kode
 Kanvas memakai latar gelap OLED / editorial ultra-bersih (`#050507`, `#090b10`, `#0c0c0d`) atau kertas hangat (`#f3efe6` untuk *Editorial Paper Code*).
-Tipografi wajib memakai tumpukan font monospace presisi: `'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SF Mono', Consolas, monospace` dengan kerning rapat dan anti-aliasing tinggi (`imageSmoothingQuality = 'high'`).
+Tipografi wajib memakai tumpukan font monospace presisi: `'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SF Mono', Consolas, monospace`.
 
 Enam variasi gaya resmi (`theme`):
-1. `oled-vscode-amber` (Default - persis film kode `heart.js`): latar `#050507`, keyword crimson `#f43f5e`, ident ice-blue `#7dd3fc`, string/cream `#f5f5f4`, blok kursor amber menyala lembut `#ff7a18` dengan bloom lokal sempit radius `18px` hanya di sekitar kursor.
-2. `tokyo-midnight-ide`: latar `#070a0f`, aksen biru pucat `#93c5fd`, perak `#cbd5e1`, lavender `#c4b5fd`, kursor cyan tajam `#38bdf8`, panduan indentasi vertikal tipis, dan highlight baris aktif super halus.
-3. `crimson-terminal-noir`: latar `#040405`, kode monokrom `#e2e8f0` / `#94a3b8`, string merah darah `#ef4444`, garis scan CRT tipis opacity `0.04`, dan kursor crimson `#e11d48`.
-4. `matrix-phosphor-clean`: latar karbon `#060907`, shell Unix bersih hijau-mint fosfor `#4ade80` dan putih gading `#f0fdf4`, prompt baris nyata tanpa hujan angka klise.
-5. `editorial-paper-code`: mode terang kertas editorial `#f3efe6`, tinta arang `#141413`, aksen terracotta `#c2410c`, komentar slate `#475569`, kursor blok hitam tegas `#141413`.
-6. `split-diff-cinema`: estetika Git Diff di atas slate `#080b10`, baris kenangan lama meredup dengan penanda `-` merah lembut, baris aktif saat ini tampil tajam dengan penanda `+` hijau mint `#4ade80` dan putih terang.
+1. `oled-vscode-amber`: latar `#050507`, keyword crimson `#f43f5e`, ident ice-blue `#7dd3fc`, string/cream `#f5f5f4`, kursor amber `#ff7a18`.
+2. `tokyo-midnight-ide`: latar `#070a0f`, aksen biru pucat `#93c5fd`, perak `#cbd5e1`, lavender `#c4b5fd`, kursor cyan `#38bdf8`, panduan indentasi tipis.
+3. `crimson-terminal-noir`: latar `#040405`, kode monokrom `#e2e8f0`, string merah darah `#ef4444`, garis scan CRT tipis opacity `0.04`, kursor merah `#ef4444`.
+4. `matrix-phosphor-clean`: latar karbon `#060907`, shell Unix fosfor hijau-mint `#4ade80` bersih tanpa hujan angka klise.
+5. `editorial-paper-code`: mode terang kertas editorial `#f3efe6`, tinta arang `#141413`, aksen terracotta `#c2410c`.
+6. `split-diff-cinema`: estetika Git Diff di atas slate `#080b10`, baris lama redup `-`, baris aktif menyala `+` hijau mint `#4ade80`.
 
 ## 3. Hukum Virtual Spring Camera Rig (`cameraRig.js`)
-Kamera virtual `(camX, camY, camZoom)` digerakkan oleh integrasi pegas teredam deterministik pada `120 Hz` internal sub-stepping agar preview `60 FPS` dan render `1080p` selalu presisi tanpa jitter:
-- Parameter pegas inti: `stiffness: 42 - 65` (default `54`), `damping: 11 - 14` (default `12.5`), `mass: 1`.
-- **Typing Follow Horizontal:** Kamera mengejar koordinat ujung kursor ketik aktif disertai `lookAhead` ke kanan agar teks panjang tidak pernah menabrak tepi layar.
-- **Line Shift & Depth Fade:** Saat berpindah baris (`Enter`), kamera meluncur vertikal mulus dan baris lama turun opasitasnya dari `1.0` menuju `0.22` (*depth fade*), sedangkan tepi atas dan bawah memudar lembut (*editorial vignette*).
-- **Organik & Audio Breathing:** Kecepatan ketikan karakter memberi jeda alami pada tanda baca (`,`, `.`, `(`, `{`, `"`, `;`), memperhitungkan `tempoMultiplier` dari BPM audio, dan merespons puncak bass dengan pernapasan skala kamera halus (`+0.8%` hingga `+2.2%`).
-- **Cinematic Finale Zoom-Out:** Pada `10% - 15%` durasi penutup (`outroRatio: 0.14`), kamera melakukan smooth pull-back (`zoom: 1.45 -> 0.88`) memperlihatkan bingkai jendela IDE utuh, nomor baris gutter, minimap kanan samar, status bar mikro, dan panel **Integrated Terminal** yang meluncur naik dari bawah.
+Kamera virtual `(camX, camY, camZoom)` disimulasikan deterministik pada `120 Hz` sub-stepping:
+- Parameter dasar: `stiffness` (`36 - 86`), `damping` (`11.2 - 16`), menyesuaikan slider **Kehalusan Kamera** dan **Gaya Transisi** (`camera-glide`, `snap-cut`, `zoom-focus`, `glitch-shift`, `vertical-mask`).
+- Mengikuti kursor ketik horizontal dengan look-ahead ke kanan, meluncur mulus saat ganti baris dengan *depth fade* baris lama (`1.0 -> 0.12..0.38`), dan melakukan smooth zoom-out `1.45 -> 0.88` pada penutup Integrated Terminal.
 
-## 4. Aturan Transformasi Lirik -> Kode Puitis (`lyricToCodeCompiler.js`)
-1. Baris pembuka otomatis:
-   - Header: `/** <slug>.js - <judul> · <artis> */` (atau `#` untuk Python, `//` untuk Rust/C++).
-   - Import: `import { <keyword> } from "./<theme>";` (atau `from <theme> import <keyword>` / `use <theme>::<keyword>;` / `#include "<theme>.hpp"`).
-2. Pola baris lirik bergantian (tidak boleh mengulang pola identik berturut-turut):
-   - Kondisional: `if ( <awal> === "<tengah>" ) return <akhir>;`
-   - Deklarasi async: `const <subjek> = await <aksi>( "<sisa>" );`
-   - Pemanggilan method: `<obj>.<aksi>( "<sisa>" );`
-   - Blok / fungsi: `<kata1>_<kata2>( "<frasa>" ) { <akhir> }`
-   - Error / try-catch emosi: `throw new Error( "<baris>" );` atau `try { <awal>(); } catch ( <kata> ) { return "<sisa>"; }`
-3. Jeda instrumental (> `1.8` detik antar baris atau baris kosong) otomatis menyisipkan komentar ritmis `// ......` yang diketik per karakter.
-4. **Integrated Terminal Outro** otomatis menyusun eksekusi puitis dari judul/kata kunci lagu:
-   - Contoh command: `$ node <slug>.js` -> error/output puitis `ReferenceError: <kataKunci> is not defined`, baris stack `at <barisTerakhir> (<fileName>:24:2)`, lalu prompt komentar akhir `$ // maybe`.
+## 4. Text Direction & Video Reference DNA
+- **Text Direction (`textDirectionEngine.js`):** Parser kata kunci bebas (Indonesia & Inggris) + tag inline per baris (`[zoom:1.5, glitch, color:#38bdf8]`) memetakan maksud pengguna ke parameter kamera, ketikan, kursor, transisi, font, dan outro tanpa menyentuh backend.
+- **Video Reference Gatekeeper (`videoRefAnalyzer.js`):** Menilai 18-24 frame via 4 metrik CV (`backgroundUniformity >= 0.45`, `horizontalTextBandScore >= 0.30`, `paletteDisciplineScore`, `motionCoherenceScore`, skor akhir `>= 62%`). Video vlog/alam/non-kode ditolak tegas sebelum ekstraksi palet & ritme DNA.
 
-## 5. Kontrak Schema JSON Koreografi & Custom JS
-Format Schema JSON lengkap yang didukung langsung oleh Editor Kode `Kinetic Lyric Studio`:
-```json
-{
-  "fileName": "heart.js",
-  "language": "javascript",
-  "theme": "oled-vscode-amber",
-  "lines": [
-    {
-      "start": 0.0,
-      "end": 1.6,
-      "rawLyric": "Header import",
-      "zoomBias": 1.0,
-      "pauseAfter": 0.1,
-      "tokens": [
-        { "text": "import", "type": "keyword" },
-        { "text": " { ", "type": "punct" },
-        { "text": "pulse", "type": "ident" },
-        { "text": " } ", "type": "punct" },
-        { "text": "from", "type": "keyword" },
-        { "text": " \"./midnight\"", "type": "string" },
-        { "text": ";", "type": "punct" }
-      ]
-    }
-  ],
-  "terminalOutro": {
-    "command": "node heart.js",
-    "errorType": "ReferenceError",
-    "message": "forever is not defined",
-    "stackLines": ["at Object.<anonymous> (heart.js:18:4)"],
-    "finalComment": "// maybe"
-  }
-}
-```
-Format Custom JS juga didukung melalui fungsi ter-sandbox:
-`function renderFrame({ ctx, width, height, scale, unitScale, time, duration, audio, camera, helpers, accentColor })`
+## 5. Audio Metadata, Vocal Bandpass VAD & Alignment (`audioLyricVerifier.js`)
+- Membaca header biner `ID3v2` (`TIT2`, `TPE1`) / atom `MP4` (`©nam`, `©ART`) untuk mencegah salah lagu.
+- Analisis Voice Activity Detection pada pita suara manusia `300 - 3400 Hz` mengekstrak `vocalSegments` nyata, menolak audio bisu/tanpa vokal (`coverage < 12%`) atau kepadatan suku kata mustahil (`< 0.45` atau `> 11.5` suku kata/detik), dan memetakan jadwal pengetikan baris kode tepat di momen masuknya vokal (`alignCuesWithVocalSegments`).
 
-## 6. Spesifikasi Render Native 1080p (`videoExporter.js`)
-- Skala koordinat proporsional `scale = width / 1080` sehingga preview dan export selalu identik.
-- Dimensi Offscreen Canvas: `1080x1920` (9:16), `1080x1080` (1:1), `1920x1080` (16:9).
-- Framerate & Bitrate: `60 FPS`, `videoBitsPerSecond: 14_000_000` (`14 Mbps`), `audioBitsPerSecond: 256_000` (`256 kbps`), disinkronkan langsung ke jam `AudioContext` sejak `startOffsetSec`.
+## 6. Stopword-Free Poetic Code & 1080p Export
+- Pembangkit identifier `lyricToCodeCompiler.js` menyaring seluruh keyword bahasa kode serta stopword Inggris & Indonesia agar modul `import` dan fungsi selalu puitis (nol `if_val`).
+- Export berjalan pada Offscreen Canvas native (`1080x1920`, `1080x1080`, `1920x1080`) di `60 FPS`, `14 Mbps` video, dan `256 kbps` audio.
