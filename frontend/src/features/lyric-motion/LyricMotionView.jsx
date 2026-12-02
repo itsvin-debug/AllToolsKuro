@@ -29,7 +29,8 @@ import {
   ChevronDown,
   ChevronUp,
   HelpCircle,
-  AudioWaveform
+  AudioWaveform,
+  RefreshCw
 } from 'lucide-react';
 import CosmicBackButton from '../../shared/components/CosmicBackButton';
 import { copyTextToClipboard } from '../../shared/utils/clipboard';
@@ -63,7 +64,7 @@ import {
 } from './textDirectionEngine.js';
 import { analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
 import { verifySoundMatchesLyrics } from './audioLyricVerifier.js';
-import { transcribeSoundToLyrics } from './audioTranscriber.js';
+import { autoDetectLyricsFromAudio } from './audioAutoTranscribe.js';
 import { bakeCameraTrajectory } from './cameraRig.js';
 import { CINEMA_CODE_STYLES, renderSceneFrame } from './sceneRenderers.js';
 import { ASPECT_RATIO_PRESETS, exportKineticVideo1080p } from './videoExporter.js';
@@ -98,19 +99,42 @@ const OUTRO_STYLE_OPTIONS = [
 ];
 
 export function LyricMotionView({ onBack, onShowToast }) {
-  // Core mode & content
-  const [inputMode, setInputMode] = useState('lyrics'); // 'lyrics' | 'code'
+  // Strictly isolated state across all 3 modes (ZERO shared dummy lyrics leaking into Sound-Only!)
+  const [inputMode, setInputMode] = useState('lyrics'); // 'lyrics' | 'sound-only' | 'code'
   const [songTitle, setSongTitle] = useState('Heart');
   const [artist, setArtist] = useState('Midnight Studio');
   const [codeLanguage, setCodeLanguage] = useState('javascript');
-  const [lyricsText, setLyricsText] = useState(SAMPLE_LYRICS_PRESET);
+
+  // Mode 1 isolated state
+  const [manualLyricsText, setManualLyricsText] = useState(SAMPLE_LYRICS_PRESET);
+
+  // Mode 2 isolated state (Sound Saja - Auto-Lirik AI)
+  const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
+  const [autoMaxClipSec, setAutoMaxClipSec] = useState(28);
+  const [detectedLyricsLines, setDetectedLyricsLines] = useState([]);
+  const [detectedLrcText, setDetectedLrcText] = useState('');
+  const [transcribeStatus, setTranscribeStatus] = useState('idle'); // 'idle' | 'loading' | 'success' | 'no_vocals' | 'error'
+  const [transcribeProgress, setTranscribeProgress] = useState(0);
+  const [transcribeStageText, setTranscribeStageText] = useState('');
+  const [transcribeMeta, setTranscribeMeta] = useState({
+    provider: '',
+    detectedLanguage: 'auto',
+    suggestedTitle: '',
+    lineCount: 0,
+    effectiveDurationSec: 0,
+    errorCode: '',
+    errorMessage: '',
+    providerErrors: []
+  });
+
+  // Mode 3 isolated state
   const [codeText, setCodeText] = useState(PROGRAM_CODE_TEMPLATES.schemaJsonHeart.code);
 
   // Guides & panels visibility
   const [guideOpen, setGuideOpen] = useState(false);
   const [proOpen, setProOpen] = useState(true);
 
-  // Style & ratio baseline
+  // Visual theme & ratio baseline
   const [selectedStyle, setSelectedStyle] = useState('oled-vscode-amber');
   const [aspectRatio, setAspectRatio] = useState('9:16');
   const [manualBpm, setManualBpm] = useState(115);
@@ -119,10 +143,10 @@ export function LyricMotionView({ onBack, onShowToast }) {
   const [directionText, setDirectionText] = useState('');
   const parsedDirection = useMemo(() => parseEditReferenceText(directionText), [directionText]);
 
-  // Feature 2: Video Reference + Strict Gatekeeper
+  // Feature 2: Video Reference + CV Gatekeeper
   const [videoRefStatus, setVideoRefStatus] = useState({ state: 'idle', progress: 0, result: null, fileName: '' });
 
-  // Pro Controls (explicit user overrides blended cleanly over Text Direction & Video DNA)
+  // Feature 4: Pro Controls
   const [proControls, setProControls] = useState({
     transitionStyle: null,
     layoutVariant: null,
@@ -144,7 +168,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     customFinalComment: ''
   });
 
-  // Audio + Sound-Lyric Verification state
+  // Audio state
   const [audioFileName, setAudioFileName] = useState('');
   const [audioRawBytes, setAudioRawBytes] = useState(null);
   const [audioBuffer, setAudioBuffer] = useState(null);
@@ -162,19 +186,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
     vocalSegments: []
   });
 
-  // Mode 2: Sound Saja (Auto-Deteksi Lirik AI) state
-  const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
-  const [autoMaxClipSec, setAutoMaxClipSec] = useState(35);
-  const [autoTranscribeStatus, setAutoTranscribeStatus] = useState({
-    state: 'idle', // 'idle' | 'running' | 'done'
-    stageText: '',
-    ok: true,
-    mode: '',
-    notice: '',
-    detectedLanguage: 'auto',
-    lineCount: 0
-  });
-
   // Playback & UI refs
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -183,6 +194,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
   const [copiedAiPrompt, setCopiedAiPrompt] = useState(false);
+  const [copiedDetectedLrc, setCopiedDetectedLrc] = useState(false);
   const [runtimeConsoleError, setRuntimeConsoleError] = useState('');
 
   // Export state
@@ -198,6 +210,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
   const audioInputRef = useRef(null);
   const videoRefInputRef = useRef(null);
   const exportAbortRef = useRef(null);
+  const transcribeAbortRef = useRef(null);
+  const transcribeReqIdRef = useRef(0);
   const playbackRafRef = useRef(null);
   const currentTimeRef = useRef(0);
   const audioPlayCtxRef = useRef(null);
@@ -216,6 +230,13 @@ export function LyricMotionView({ onBack, onShowToast }) {
     [startOffsetInput, audioDurationSec]
   );
 
+  // Exact audio duration locked for Sound-Only mode (never hardcoded 00:30!)
+  const soundOnlyWindowSec = useMemo(() => {
+    if (!audioBuffer) return 0;
+    const remain = Math.max(1.5, audioBuffer.duration - startOffsetSec);
+    return Number(Math.min(remain, autoMaxClipSec).toFixed(3));
+  }, [audioBuffer, startOffsetSec, autoMaxClipSec]);
+
   const effectiveBpm = audioAnalysis?.detectedBpm || manualBpm;
 
   useEffect(() => {
@@ -228,19 +249,34 @@ export function LyricMotionView({ onBack, onShowToast }) {
     setAudioAnalysis(analysis);
   }, [audioBuffer, startOffsetSec]);
 
-  // Run multi-layer Sound <-> Lyrics verification automatically whenever audio/lyrics/title/offset changes
+  // Mode 1 Sound <-> Lyrics Verification Audit
   useEffect(() => {
+    if (inputMode !== 'lyrics' || !audioBuffer) {
+      if (!audioBuffer) {
+        setAudioVerification({
+          verified: true,
+          status: 'idle',
+          scorePct: 100,
+          reasons: [],
+          badgeTitle: 'Mode Visual Sunyi (Tanpa Audio)',
+          details: 'Unggah audio MP3/WAV/M4A untuk verifikasi vokal & sinkronisasi otomatis.',
+          vocalSegments: []
+        });
+      }
+      return undefined;
+    }
+
     let cancelled = false;
     const check = async () => {
-      const parsedCheck = parseLyricsInput(lyricsText, { bpm: effectiveBpm });
+      const parsedCheck = parseLyricsInput(manualLyricsText, { bpm: effectiveBpm });
       const res = await verifySoundMatchesLyrics({
         arrayBuffer: audioRawBytes,
         fileName: audioFileName,
         audioBuffer,
         songTitle,
-        lyricsText,
+        lyricsText: manualLyricsText,
         startOffsetSec,
-        durationSec: audioBuffer ? Math.min(120, Math.max(3, audioBuffer.duration - startOffsetSec)) : null,
+        durationSec: Math.min(120, Math.max(3, audioBuffer.duration - startOffsetSec)),
         hasManualLrc: parsedCheck.hasTimestamps
       });
       if (!cancelled) {
@@ -249,11 +285,128 @@ export function LyricMotionView({ onBack, onShowToast }) {
     };
     check();
     return () => { cancelled = true; };
-  }, [audioRawBytes, audioFileName, audioBuffer, songTitle, lyricsText, startOffsetSec, effectiveBpm]);
+  }, [inputMode, audioRawBytes, audioFileName, audioBuffer, songTitle, manualLyricsText, startOffsetSec, effectiveBpm]);
 
-  // Merge effective Studio Options: Baseline <- Video DNA <- Text Direction <- Explicit Pro Overrides
+  // Run dual-engine transcription safely with AbortController & Request ID guard
+  const triggerSoundOnlyTranscription = useCallback(async (targetBuffer, targetOffset, targetMaxSec, targetLangHint, targetFileName) => {
+    const buf = targetBuffer || audioBuffer;
+    if (!buf) {
+      notify('Unggah file audio lagu dulu untuk mendeteksi lirik otomatis.', 'error');
+      return;
+    }
+
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
+    const reqId = ++transcribeReqIdRef.current;
+
+    setIsPlaying(false);
+    setTranscribeStatus('loading');
+    setTranscribeProgress(5);
+    setTranscribeStageText('Menyiapkan audio 16kHz...');
+    setDetectedLyricsLines([]);
+    setDetectedLrcText('');
+
+    try {
+      const result = await autoDetectLyricsFromAudio({
+        audioBuffer: buf,
+        startOffsetSec: targetOffset,
+        targetWindowSec: targetMaxSec,
+        languageHint: targetLangHint,
+        endpoint: '/api/chat',
+        signal: controller.signal,
+        onProgress: (pct, msg) => {
+          if (transcribeReqIdRef.current !== reqId) return;
+          setTranscribeProgress(pct);
+          if (msg) setTranscribeStageText(msg);
+        }
+      });
+
+      if (transcribeReqIdRef.current !== reqId) return;
+
+      if (!result.ok) {
+        setTranscribeStatus(result.status === 'no_vocals' ? 'no_vocals' : 'error');
+        setDetectedLyricsLines([]);
+        setDetectedLrcText('');
+        setTranscribeMeta({
+          provider: '',
+          detectedLanguage: targetLangHint,
+          suggestedTitle: '',
+          lineCount: 0,
+          effectiveDurationSec: result.effectiveDurationSec || 0,
+          errorCode: result.code || 'TRANSCRIBE_FAILED',
+          errorMessage: result.message || 'Gagal mendeteksi lirik audio.',
+          providerErrors: result.providerErrors || []
+        });
+        notify(result.message || 'Transkripsi lirik gagal.', 'error');
+        return;
+      }
+
+      setDetectedLyricsLines(result.lines);
+      setDetectedLrcText(result.lrcText);
+      setTranscribeStatus('success');
+      setTranscribeProgress(100);
+      setTranscribeMeta({
+        provider: result.provider,
+        detectedLanguage: result.detectedLanguage,
+        suggestedTitle: result.suggestedTitle || targetFileName?.replace(/\.[^/.]+$/, '') || 'Sound Track',
+        lineCount: result.lines.length,
+        effectiveDurationSec: result.effectiveDurationSec,
+        errorCode: '',
+        errorMessage: '',
+        providerErrors: []
+      });
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+      notify(`Terdeteksi ${result.lines.length} baris lirik via ${result.provider}!`, 'success');
+    } catch (err) {
+      if (err?.name === 'AbortError' || transcribeReqIdRef.current !== reqId) return;
+      setTranscribeStatus('error');
+      setDetectedLyricsLines([]);
+      setDetectedLrcText('');
+      setTranscribeMeta({
+        provider: '',
+        detectedLanguage: targetLangHint,
+        suggestedTitle: '',
+        lineCount: 0,
+        effectiveDurationSec: soundOnlyWindowSec,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: err?.message || 'Gagal menghubungi layanan transkripsi AI.',
+        providerErrors: [err?.message || 'Koneksi terputus']
+      });
+      notify(err?.message || 'Gagal menghubungi layanan transkripsi AI.', 'error');
+    }
+  }, [audioBuffer, notify, soundOnlyWindowSec]);
+
+  // Auto-run transcription when entering 'sound-only' with an untranscribed loaded audio file
+  useEffect(() => {
+    if (inputMode === 'sound-only' && audioBuffer && transcribeStatus === 'idle') {
+      triggerSoundOnlyTranscription(audioBuffer, startOffsetSec, autoMaxClipSec, autoLanguageHint, audioFileName);
+    }
+  }, [inputMode, audioBuffer, transcribeStatus, startOffsetSec, autoMaxClipSec, autoLanguageHint, audioFileName, triggerSoundOnlyTranscription]);
+
+  // Effective studio options including honest empty overlay status for Mode 2 Sound-Only
   const effectiveStudioOptions = useMemo(() => {
     const dna = videoRefStatus.result?.passed ? videoRefStatus.result : null;
+    let emptyTitle = '// Unggah lirik atau audio untuk memulai...';
+    let emptySubtitle = 'Teks lirik Anda akan diketik sinematik mengikuti irama';
+
+    if (inputMode === 'sound-only') {
+      if (!audioBuffer) {
+        emptyTitle = '// Unggah sound untuk mendeteksi lirik otomatis...';
+        emptySubtitle = 'Mode Sound Saja: bebas lirik dummy, 100% mengikuti audio asli';
+      } else if (transcribeStatus === 'loading') {
+        emptyTitle = `// ${transcribeStageText || 'Sedang mendengarkan & mendeteksi lirik...'}`;
+        emptySubtitle = `Proses ${transcribeProgress}% • Durasi segmen ${formatSecToMMSS(soundOnlyWindowSec)}`;
+      } else if (transcribeStatus === 'no_vocals') {
+        emptyTitle = '// Tidak ada vokal bernyanyi yang terdeteksi';
+        emptySubtitle = transcribeMeta.errorMessage || 'Geser Start Offset atau gunakan Mode 1';
+      } else if (transcribeStatus === 'error') {
+        emptyTitle = `// Transkripsi Gagal (${transcribeMeta.errorCode || 'ERROR'})`;
+        emptySubtitle = transcribeMeta.errorMessage || 'Periksa koneksi / API Key transkripsi';
+      }
+    }
+
     return {
       ...DEFAULT_DIRECTION_CONFIG,
       ...(dna?.dna ? {
@@ -263,7 +416,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
       } : {}),
       ...(dna?.palette ? { videoDnaPalette: dna.palette } : {}),
       ...(parsedDirection.hasCustomDirection ? parsedDirection : {}),
-      // Explicit Pro sliders/selects win when touched
       transitionStyle: proControls.transitionStyle ?? (parsedDirection.hasCustomDirection ? parsedDirection.transitionStyle : (dna?.dna?.recommendedTransition || DEFAULT_DIRECTION_CONFIG.transitionStyle)),
       layoutVariant: proControls.layoutVariant ?? (parsedDirection.hasCustomDirection ? parsedDirection.layoutVariant : DEFAULT_DIRECTION_CONFIG.layoutVariant),
       cursorStyle: proControls.cursorStyle ?? (parsedDirection.hasCustomDirection ? parsedDirection.cursorStyle : DEFAULT_DIRECTION_CONFIG.cursorStyle),
@@ -277,28 +429,88 @@ export function LyricMotionView({ onBack, onShowToast }) {
       showLineNumbers: proControls.showLineNumbers,
       showMinimap: proControls.showMinimap,
       showTerminalOutro: proControls.showTerminalOutro,
-      autoCutAngles: proControls.autoCutAngles
+      autoCutAngles: proControls.autoCutAngles,
+      emptyTitle,
+      emptySubtitle
     };
-  }, [videoRefStatus, parsedDirection, proControls]);
+  }, [
+    videoRefStatus,
+    parsedDirection,
+    proControls,
+    inputMode,
+    audioBuffer,
+    transcribeStatus,
+    transcribeStageText,
+    transcribeProgress,
+    transcribeMeta,
+    soundOnlyWindowSec
+  ]);
 
-  const parsedLyrics = useMemo(() => {
+  // Mode 1 parsed cues (ONLY touched in Mode 1)
+  const parsedManualLyrics = useMemo(() => {
     const remainingAudio = audioBuffer ? Math.max(5, audioBuffer.duration - startOffsetSec) : 0;
-    return parseLyricsInput(lyricsText, {
+    return parseLyricsInput(manualLyricsText, {
       bpm: effectiveBpm,
       targetDurationSec: remainingAudio > 0 ? Math.min(remainingAudio, 95) : 0
     });
-  }, [lyricsText, effectiveBpm, audioBuffer, startOffsetSec]);
+  }, [manualLyricsText, effectiveBpm, audioBuffer, startOffsetSec]);
 
-  const lyricsCodeProgram = useMemo(() => {
+  // Mode 2 parsed cues (ONLY reads `detectedLrcText` / `detectedLyricsLines`, NEVER reads `manualLyricsText`!)
+  const parsedSoundOnlyCues = useMemo(() => {
+    if (transcribeStatus !== 'success' && detectedLyricsLines.length === 0) {
+      return [];
+    }
+    const edited = parseLyricsInput(detectedLrcText, {
+      bpm: effectiveBpm,
+      targetDurationSec: soundOnlyWindowSec || 10
+    });
+    if (edited.cues.length > 0 && edited.hasTimestamps) {
+      return edited.cues.map((c) => ({ ...c, source: 'auto-transcribed' }));
+    }
+    return detectedLyricsLines.map((l, idx) => ({
+      id: `auto_cue_${idx + 1}`,
+      index: idx,
+      start: l.start,
+      end: l.end,
+      text: l.text,
+      source: 'auto-transcribed'
+    }));
+  }, [transcribeStatus, detectedLyricsLines, detectedLrcText, effectiveBpm, soundOnlyWindowSec]);
+
+  // Strict isolated program builder per active mode
+  const compiledProgram = useMemo(() => {
+    if (inputMode === 'sound-only') {
+      const titleForSound = transcribeMeta.suggestedTitle ||
+        (audioFileName ? audioFileName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() : '') ||
+        'Sound Track';
+
+      return compileLyricsToCodeProgram({
+        cues: parsedSoundOnlyCues,
+        totalDurationSec: soundOnlyWindowSec || transcribeMeta.effectiveDurationSec || 10,
+        songTitle: titleForSound,
+        artist: transcribeMeta.provider ? `AI (${transcribeMeta.provider})` : 'Vocal Track',
+        language: codeLanguage,
+        theme: selectedStyle,
+        vocalSegments: null,
+        hasManualTimestamps: true,
+        lockExactCueTimestamps: true,
+        customFileName: proControls.customFileName,
+        customErrorMessage: proControls.customErrorMessage,
+        customFinalComment: proControls.customFinalComment,
+        outroStyle: effectiveStudioOptions.outroStyle,
+        syntaxPatternMode: proControls.syntaxPatternMode
+      });
+    }
+
     return compileLyricsToCodeProgram({
-      cues: parsedLyrics.cues,
-      totalDurationSec: parsedLyrics.totalDurationSec,
+      cues: parsedManualLyrics.cues,
+      totalDurationSec: parsedManualLyrics.totalDurationSec,
       songTitle: songTitle.trim() || 'Heart',
       artist: artist.trim() || 'Midnight Studio',
       language: codeLanguage,
       theme: selectedStyle,
       vocalSegments: audioVerification.verified ? audioVerification.vocalSegments : null,
-      hasManualTimestamps: parsedLyrics.hasTimestamps,
+      hasManualTimestamps: parsedManualLyrics.hasTimestamps,
       customFileName: proControls.customFileName,
       customErrorMessage: proControls.customErrorMessage,
       customFinalComment: proControls.customFinalComment,
@@ -306,7 +518,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
       syntaxPatternMode: proControls.syntaxPatternMode
     });
   }, [
-    parsedLyrics,
+    inputMode,
+    parsedSoundOnlyCues,
+    soundOnlyWindowSec,
+    transcribeMeta,
+    audioFileName,
+    parsedManualLyrics,
     songTitle,
     artist,
     codeLanguage,
@@ -323,39 +540,42 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (inputMode !== 'code') {
       return {
         ok: true,
-        kind: 'lyrics',
-        program: lyricsCodeProgram,
-        totalDurationSec: lyricsCodeProgram.totalDurationSec,
+        kind: inputMode,
+        program: compiledProgram,
+        totalDurationSec: compiledProgram.totalDurationSec,
         renderFn: null,
         error: null
       };
     }
     const fallbackDur = audioBuffer
       ? Math.max(5, Math.min(95, audioBuffer.duration - startOffsetSec))
-      : lyricsCodeProgram.totalDurationSec || 14;
+      : compiledProgram.totalDurationSec || 14;
     return compileChoreographyCode(codeText, {
       theme: selectedStyle,
       durationSec: fallbackDur
     });
-  }, [inputMode, codeText, lyricsCodeProgram, audioBuffer, startOffsetSec, selectedStyle]);
+  }, [inputMode, codeText, compiledProgram, audioBuffer, startOffsetSec, selectedStyle]);
 
   const activeProgram = inputMode === 'code' && compiledDirectCode.kind === 'json'
     ? compiledDirectCode.program
-    : lyricsCodeProgram;
+    : compiledProgram;
 
   const customRenderFn = inputMode === 'code' && compiledDirectCode.kind === 'js'
     ? compiledDirectCode.renderFn
     : null;
 
   const totalDurationSec = useMemo(() => {
+    if (inputMode === 'sound-only') {
+      return Math.max(2, soundOnlyWindowSec || activeProgram?.totalDurationSec || 10);
+    }
     if (inputMode === 'code') {
       if (compiledDirectCode.kind === 'js' && audioBuffer) {
         return Math.max(5, Math.min(95, audioBuffer.duration - startOffsetSec));
       }
       return Math.max(3, compiledDirectCode.totalDurationSec || 14);
     }
-    return Math.max(3, lyricsCodeProgram.totalDurationSec || 14);
-  }, [inputMode, compiledDirectCode, lyricsCodeProgram, audioBuffer, startOffsetSec]);
+    return Math.max(3, activeProgram?.totalDurationSec || 14);
+  }, [inputMode, soundOnlyWindowSec, compiledDirectCode, activeProgram, audioBuffer, startOffsetSec]);
 
   const cameraTimeline = useMemo(() => {
     if (!activeProgram) return null;
@@ -368,7 +588,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     });
   }, [activeProgram, audioAnalysis, effectiveBpm, effectiveStudioOptions]);
 
-  const displayLines = useMemo(() => getDisplayLineIndexes(lyricsText), [lyricsText]);
+  const displayLines = useMemo(() => getDisplayLineIndexes(manualLyricsText), [manualLyricsText]);
   const aspectSpec = ASPECT_RATIO_PRESETS[aspectRatio] || ASPECT_RATIO_PRESETS['9:16'];
 
   const previewDims = useMemo(() => {
@@ -376,6 +596,18 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (aspectRatio === '1:1') return { width: 640, height: 640 };
     return { width: 540, height: 960 };
   }, [aspectRatio]);
+
+  // Identify currently sung line inside detectedLrcText while playing Sound-Only
+  const activeSoundOnlyLineText = useMemo(() => {
+    if (inputMode !== 'sound-only' || parsedSoundOnlyCues.length === 0) return '';
+    for (let i = 0; i < parsedSoundOnlyCues.length; i += 1) {
+      const c = parsedSoundOnlyCues[i];
+      if (currentTime >= c.start && currentTime <= c.end + 0.15) {
+        return `[${formatSecToMMSS(c.start)}] ${c.text}`;
+      }
+    }
+    return '';
+  }, [inputMode, parsedSoundOnlyCues, currentTime]);
 
   useEffect(() => {
     setRuntimeConsoleError('');
@@ -385,7 +617,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     try {
       audioPlaySrcRef.current?.stop();
     } catch {
-      // Ignore already stopped source
+      // Ignore already stopped buffer source
     }
     audioPlaySrcRef.current = null;
     if (audioPlayCtxRef.current) {
@@ -509,6 +741,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
         prevExportUrlRef.current = '';
       }
       exportAbortRef.current?.abort();
+      transcribeAbortRef.current?.abort();
     };
   }, []);
 
@@ -558,20 +791,28 @@ export function LyricMotionView({ onBack, onShowToast }) {
 
   const handleAudioFileLoad = async (file) => {
     if (!file) return;
+    transcribeAbortRef.current?.abort();
     setIsDecodingAudio(true);
     try {
       const rawBuf = await file.arrayBuffer();
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) throw new Error('Browser tidak mendukung Web Audio API.');
-
       const decoded = await decodeAudioFile(file);
       setAudioRawBytes(rawBuf);
       setAudioBuffer(decoded);
       setAudioFileName(file.name);
+      setDetectedLyricsLines([]);
+      setDetectedLrcText('');
+      setTranscribeStatus('idle');
       setIsPlaying(false);
       currentTimeRef.current = 0;
       setCurrentTime(0);
-      notify(`Audio "${file.name}" dimuat (${formatSecToMMSS(decoded.duration)}). Menjalankan audit vokal...`, 'info');
+
+      if (inputMode === 'sound-only') {
+        notify(`Audio "${file.name}" (${formatSecToMMSS(decoded.duration)}) dimuat. Memulai deteksi lirik otomatis...`, 'info');
+        const offset = parseTimestampToSec(startOffsetInput, Math.max(0, decoded.duration - 1));
+        triggerSoundOnlyTranscription(decoded, offset, autoMaxClipSec, autoLanguageHint, file.name);
+      } else {
+        notify(`Audio "${file.name}" dimuat (${formatSecToMMSS(decoded.duration)}).`, 'success');
+      }
     } catch (err) {
       notify(err?.message || 'Gagal membaca file audio.', 'error');
     } finally {
@@ -615,7 +856,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      setLyricsText(String(reader.result || ''));
+      setManualLyricsText(String(reader.result || ''));
       setTapCursor(0);
       notify(`File "${file.name}" dimuat.`, 'success');
     };
@@ -630,84 +871,27 @@ export function LyricMotionView({ onBack, onShowToast }) {
     }
     const targetIdx = Math.min(tapCursor, displayLines.length - 1);
     const targetLine = displayLines[targetIdx];
-    const updated = tapSyncSetLineTimestamp(lyricsText, targetLine.rawIndex, currentTimeRef.current);
-    setLyricsText(updated);
+    const updated = tapSyncSetLineTimestamp(manualLyricsText, targetLine.rawIndex, currentTimeRef.current);
+    setManualLyricsText(updated);
     const nextCursor = targetIdx + 1 < displayLines.length ? targetIdx + 1 : 0;
     setTapCursor(nextCursor);
     notify(`Baris ${targetIdx + 1} di-sync ke ${formatSecToMMSS(currentTimeRef.current)}.`, 'success');
   };
 
   const handleConvertToCodeMode = () => {
-    setCodeText(programToSchemaJsonCode(lyricsCodeProgram));
+    setCodeText(programToSchemaJsonCode(compiledProgram));
     setInputMode('code');
-    notify('Lirik & Terminal Outro diubah menjadi Schema Kode JSON!', 'success');
+    notify('Program Kode & Terminal Outro dibuka di Mode Kode Langsung!', 'success');
   };
 
-  const handleAutoTranscribeAudio = async () => {
-    if (!audioBuffer) {
-      notify('Unggah file audio lagu dulu di tombol Audio atau Stage Preview.', 'error');
-      return;
-    }
-    setIsPlaying(false);
-    setAutoTranscribeStatus({
-      state: 'running',
-      stageText: 'Memulai analisis pita vokal 300-3400Hz...',
-      ok: true,
-      mode: '',
-      notice: '',
-      detectedLanguage: autoLanguageHint,
-      lineCount: 0
-    });
-
-    try {
-      const result = await transcribeSoundToLyrics({
-        audioBuffer,
-        startOffsetSec,
-        maxClipSec: autoMaxClipSec,
-        languageHint: autoLanguageHint,
-        endpoint: '/api/chat',
-        onStage: (msg) => {
-          setAutoTranscribeStatus((prev) => ({ ...prev, stageText: msg }));
-        }
-      });
-
-      if (!result.ok) {
-        setAutoTranscribeStatus({
-          state: 'done',
-          stageText: '',
-          ok: false,
-          mode: result.mode,
-          notice: result.message || 'Audio tidak memiliki vokal jelas untuk ditranskrip.',
-          detectedLanguage: autoLanguageHint,
-          lineCount: 0
-        });
-        notify(result.message || 'Gagal mendeteksi vokal pada audio.', 'error');
-        return;
-      }
-
-      setLyricsText(result.lrcText);
-      setTapCursor(0);
-      setAutoTranscribeStatus({
-        state: 'done',
-        stageText: '',
-        ok: true,
-        mode: result.mode,
-        notice: result.notice || 'Transkripsi vokal & timestamp .LRC selesai.',
-        detectedLanguage: result.detectedLanguage || autoLanguageHint,
-        lineCount: result.lines.length
-      });
-      notify(result.notice || `Berhasil memetakan ${result.lines.length} baris lirik dari audio!`, 'success');
-    } catch (err) {
-      setAutoTranscribeStatus({
-        state: 'done',
-        stageText: '',
-        ok: false,
-        mode: 'error',
-        notice: err?.message || 'Gagal menjalankan Auto-Deteksi Lirik.',
-        detectedLanguage: autoLanguageHint,
-        lineCount: 0
-      });
-      notify(err?.message || 'Gagal menjalankan Auto-Deteksi Lirik.', 'error');
+  const handleCopyDetectedLrc = async () => {
+    const res = await copyTextToClipboard(detectedLrcText);
+    if (res?.success) {
+      setCopiedDetectedLrc(true);
+      setTimeout(() => setCopiedDetectedLrc(false), 2000);
+      notify('Lirik .LRC hasil deteksi disalin!', 'success');
+    } else {
+      notify(res?.message || 'Gagal menyalin.', 'error');
     }
   };
 
@@ -716,7 +900,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
       songTitle: songTitle.trim() || 'Heart',
       artist: artist.trim() || 'Midnight Studio',
       language: codeLanguage,
-      lyricsText,
+      lyricsText: inputMode === 'sound-only' ? detectedLrcText : manualLyricsText,
       theme: selectedStyle,
       bpm: effectiveBpm
     });
@@ -751,8 +935,15 @@ export function LyricMotionView({ onBack, onShowToast }) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const isAudioRejected = Boolean(inputMode === 'lyrics' && audioBuffer && audioVerification.status === 'rejected');
+  const isSoundOnlyNotReady = Boolean(inputMode === 'sound-only' && (!audioBuffer || parsedSoundOnlyCues.length === 0));
+
   const handleGenerateVideo1080p = async () => {
-    if (inputMode === 'lyrics' && audioBuffer && !audioVerification.verified) {
+    if (isSoundOnlyNotReady) {
+      notify('Unggah sound yang memiliki vokal hingga lirik terdeteksi sebelum render 1080p.', 'error');
+      return;
+    }
+    if (isAudioRejected) {
       notify(`Generasi dibatalkan: ${audioVerification.details}`, 'error');
       return;
     }
@@ -819,6 +1010,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
     return Array.from({ length: count }, (_, idx) => idx + 1);
   }, [codeText]);
 
+  const detectedLineNumbers = useMemo(() => {
+    const count = Math.max(5, String(detectedLrcText || '').split('\n').length);
+    return Array.from({ length: count }, (_, idx) => idx + 1);
+  }, [detectedLrcText]);
+
   const seekStep = (deltaSec) => {
     const next = clampTime(currentTimeRef.current + deltaSec, totalDurationSec);
     currentTimeRef.current = next;
@@ -826,10 +1022,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
     if (isPlaying) startLiveAudioFrom(next);
   };
 
-  const isAudioRejected = Boolean(inputMode === 'lyrics' && audioBuffer && audioVerification.status === 'rejected');
-
   return (
-    <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-32 space-y-5">
+    <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-36 space-y-5">
       {/* Header bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <CosmicBackButton onClick={onBack} label="Kembali ke Beranda" />
@@ -863,8 +1057,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 Kinetic Lyric Studio
               </h1>
               <p className="text-xs sm:text-sm text-slate-700 font-medium mt-0.5 leading-relaxed">
-                Buat Film Kode Sinematik 1080p dari lirik lagu/.LRC dengan Arahan Teks, Ekstraktor Video Referensi,
-                Verifikasi Vokal 300-3400Hz, dan Kontrol Pro Lengkap.
+                Buat Film Kode Sinematik 1080p dari Lirik + Sound, Auto-Deteksi Lirik langsung dari Sound (Multi-Bahasa),
+                atau Live Code JSON/JS.
               </p>
             </div>
           </div>
@@ -879,7 +1073,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
           </div>
         </div>
 
-        {/* Collapsible Feature & Workflow Guide */}
+        {/* Collapsible Guide */}
         <div className="border-t-2 border-slate-200 pt-2.5">
           <button
             type="button"
@@ -888,7 +1082,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
           >
             <span className="inline-flex items-center gap-2">
               <HelpCircle className="w-4 h-4 text-[#ff7a18]" />
-              Panduan Lengkap Fitur & Cara Kerja (4 Langkah Mudah)
+              Panduan Lengkap Fitur & Cara Kerja (3 Jalur Input)
             </span>
             {guideOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -896,27 +1090,27 @@ export function LyricMotionView({ onBack, onShowToast }) {
           {guideOpen && (
             <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
               <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
-                <div className="font-black text-slate-900">1. Lirik & Sound Audit</div>
+                <div className="font-black text-slate-900">Mode 1: Lirik + Sound</div>
                 <p className="text-slate-700 mt-1 leading-relaxed">
-                  Tulis lirik atau impor .LRC, lalu unggah audio opsional. Sistem otomatis mengecek metadata lagu & vokal 300-3400Hz agar lirik tepat mengikuti penyanyi.
+                  Tulis lirik atau impor .LRC, lalu unggah audio opsional. Sistem memverifikasi kecocokan metadata & pita vokal 300-3400Hz.
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
-                <div className="font-black text-slate-900">2. Arahan Teks / Referensi Video</div>
+                <div className="font-black text-slate-900">Mode 2: Sound Saja (Auto AI)</div>
                 <p className="text-slate-700 mt-1 leading-relaxed">
-                  Ketik keinginan editan (mis. "zoom dekat, glitch halus, merah crimson") atau unggah video referensi code motion untuk menyalin palet & temponya.
+                  Cukup unggah lagu! Dual-engine Groq Whisper + Gemini Audio mendengarkan vokal multi-bahasa & mengunci ketikan ke timestamp asli.
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
-                <div className="font-black text-slate-900">3. Studio Pro Controls</div>
+                <div className="font-black text-slate-900">Arahan Teks & Video Ref</div>
                 <p className="text-slate-700 mt-1 leading-relaxed">
-                  Atur transisi, layout IDE/Frameless, bentuk kursor, kecepatan ketik, kehalusan pegas kamera 120Hz, ukuran font, hingga teks Terminal Outro.
+                  Atur gerak kamera lewat instruksi bahasa alami, ekstrak DNA palet dari video referensi, dan sesuaikan Kontrol Pro.
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 border-2 border-black">
-                <div className="font-black text-slate-900">4. Preview & Export HD 1080p</div>
+                <div className="font-black text-slate-900">Preview & Export HD 1080p</div>
                 <p className="text-slate-700 mt-1 leading-relaxed">
-                  Putar pratinjau langsung di Stage atau layar penuh (F), lalu render video 60 FPS (14 Mbps) siap tonton Full Screen dan download.
+                  Seluruh teks dibungkus aman tanpa terpotong di portrait 9:16, siap ditonton Full Screen dan diunduh di 60 FPS (14 Mbps).
                 </p>
               </div>
             </div>
@@ -928,12 +1122,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left Column */}
         <div className="lg:col-span-7 space-y-5 min-w-0">
-          {/* Card 1: Dual Mode Lyrics & Code Editor */}
+          {/* Card 1: 3-Mode Source Switcher */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
             <OptionFieldHeader
               title="1. Sumber Input (Pilih 1 dari 3 Jalur)"
-              summary="Pilih Mode 1 (Lirik + Sound), Mode 2 (Sound Saja - Auto-Deteksi Lirik AI), atau Mode 3 (Kode Langsung JSON/JS)."
-              detail="Mode 2 cocok jika Anda hanya punya file lagu tanpa teks lirik: sistem memetakan frasa vokal 300-3400Hz & mengekstrak lirik ke timestamp .LRC otomatis."
+              summary="Mode 1 untuk tulis/impor lirik, Mode 2 untuk Auto-Deteksi Lirik langsung dari sound, dan Mode 3 untuk edit JSON/Custom JS."
+              detail="Pada Mode 2 (Sound Saja), pratinjau stage diisolasi ketat: hanya menampilkan lirik asli hasil deteksi vokal dari file sound Anda (nol lirik dummy)."
             />
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -952,9 +1146,9 @@ export function LyricMotionView({ onBack, onShowToast }) {
 
               <button
                 type="button"
-                onClick={() => setInputMode('auto-sound')}
+                onClick={() => setInputMode('sound-only')}
                 className={`min-h-[44px] px-3 py-2 rounded-xl border-2 border-black text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
-                  inputMode === 'auto-sound'
+                  inputMode === 'sound-only'
                     ? 'bg-[#050507] text-emerald-400 shadow-[3px_3px_0px_#000]'
                     : 'bg-slate-100 text-slate-900 hover:bg-slate-200'
                 }`}
@@ -977,15 +1171,15 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </button>
             </div>
 
-            {inputMode === 'auto-sound' ? (
-              <div className="space-y-3 p-3.5 bg-slate-50 border-2 border-black rounded-xl">
+            {inputMode === 'sound-only' ? (
+              <div className="space-y-3.5 p-3.5 bg-slate-50 border-2 border-black rounded-xl">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-400 text-black border border-black rounded-md text-[11px] font-black uppercase">
                     <Sparkles className="w-3.5 h-3.5" />
-                    Auto-Deteksi Lirik dari Sound
+                    Auto-Deteksi Lirik Multi-Bahasa
                   </span>
-                  <span className="text-[11px] font-bold text-slate-700">
-                    {audioFileName ? `Audio aktif: ${audioFileName}` : 'Belum ada audio diunggah'}
+                  <span className="text-[11px] font-bold text-slate-800">
+                    {audioFileName ? `${audioFileName} (${formatSecToMMSS(soundOnlyWindowSec)})` : 'Belum ada file sound'}
                   </span>
                 </div>
 
@@ -999,16 +1193,18 @@ export function LyricMotionView({ onBack, onShowToast }) {
                       onChange={(e) => setAutoLanguageHint(e.target.value)}
                       className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
                     >
-                      <option value="auto">Auto-Deteksi (ID / EN / Mix)</option>
+                      <option value="auto">Auto-Deteksi (Semua Bahasa)</option>
                       <option value="id">Bahasa Indonesia</option>
                       <option value="en">English</option>
                       <option value="ja">Japanese</option>
+                      <option value="ko">Korean</option>
+                      <option value="es">Spanish</option>
                     </select>
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
-                      Bahasa Kode Video
+                      Bahasa Kode Output
                     </label>
                     <select
                       value={codeLanguage}
@@ -1023,16 +1219,16 @@ export function LyricMotionView({ onBack, onShowToast }) {
 
                   <div>
                     <label className="block text-[11px] font-black uppercase text-slate-800 mb-1">
-                      Durasi Klip Transkrip
+                      Batas Klip Maksimal
                     </label>
                     <select
                       value={autoMaxClipSec}
                       onChange={(e) => setAutoMaxClipSec(Number(e.target.value))}
                       className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
                     >
-                      <option value={20}>20 Detik Pertama (Cepat)</option>
-                      <option value={35}>35 Detik (Disarankan)</option>
-                      <option value={45}>45 Detik (Maksimal)</option>
+                      <option value={28}>28 Detik (1 Chunk Cepat)</option>
+                      <option value={56}>56 Detik (2 Chunk)</option>
+                      <option value={84}>84 Detik (3 Chunk)</option>
                     </select>
                   </div>
                 </div>
@@ -1042,84 +1238,138 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     type="button"
                     disabled={isDecodingAudio}
                     onClick={() => audioInputRef.current?.click()}
-                    className="min-h-[44px] px-3.5 py-2 bg-white hover:bg-slate-100 border-2 border-black rounded-xl text-xs font-black text-slate-900 inline-flex items-center gap-2"
+                    className="min-h-[44px] flex-1 px-3.5 py-2 bg-white hover:bg-slate-100 border-2 border-black rounded-xl text-xs font-black text-slate-900 inline-flex items-center justify-center gap-2"
                   >
-                    <Upload className="w-4 h-4" />
-                    <span>{audioFileName ? 'Ganti File Lagu' : 'Unggah File Lagu (.MP3/.WAV/.M4A)'}</span>
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span>{audioFileName ? 'Ganti Sound (.MP3/.WAV/.M4A)' : 'Unggah / Drop Sound Lagu'}</span>
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={autoTranscribeStatus.state === 'running' || !audioBuffer}
-                    onClick={handleAutoTranscribeAudio}
-                    className={`min-h-[44px] flex-1 px-4 py-2 border-2 border-black rounded-xl text-xs font-black inline-flex items-center justify-center gap-2 transition-all ${
-                      !audioBuffer || autoTranscribeStatus.state === 'running'
-                        ? 'bg-slate-200 text-slate-600 cursor-not-allowed'
-                        : 'bg-[#050507] text-emerald-400 hover:bg-slate-900 shadow-[3px_3px_0px_#000]'
-                    }`}
-                  >
-                    <AudioWaveform className="w-4 h-4" />
-                    <span>
-                      {autoTranscribeStatus.state === 'running'
-                        ? 'Sedang Memindai Vokal...'
-                        : 'Deteksi Lirik Otomatis dari Sound'}
-                    </span>
-                  </button>
+                  {audioBuffer && (
+                    <button
+                      type="button"
+                      disabled={transcribeStatus === 'loading'}
+                      onClick={() => triggerSoundOnlyTranscription(audioBuffer, startOffsetSec, autoMaxClipSec, autoLanguageHint, audioFileName)}
+                      className="min-h-[44px] px-4 py-2 bg-[#050507] hover:bg-slate-900 text-emerald-400 border-2 border-black rounded-xl text-xs font-black inline-flex items-center justify-center gap-1.5 shadow-[2px_2px_0px_#000]"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${transcribeStatus === 'loading' ? 'animate-spin' : ''}`} />
+                      <span>Deteksi Ulang Lirik</span>
+                    </button>
+                  )}
                 </div>
 
-                {autoTranscribeStatus.state === 'running' && (
-                  <div className="p-2.5 bg-amber-50 border-2 border-black rounded-lg text-xs font-bold text-slate-900">
-                    {autoTranscribeStatus.stageText}
-                  </div>
-                )}
-
-                {autoTranscribeStatus.state === 'done' && (
-                  <div
-                    className={`p-3 rounded-xl border-2 border-black text-xs font-medium space-y-1 ${
-                      autoTranscribeStatus.ok ? 'bg-emerald-50 text-emerald-950' : 'bg-red-50 text-red-950'
-                    }`}
-                  >
-                    <div className="font-black">
-                      {autoTranscribeStatus.mode === 'gemini-multimodal'
-                        ? 'Transkrip AI Multimodal Berhasil'
-                        : autoTranscribeStatus.ok
-                          ? 'Penyelarasan Frasa Vokal Lokal Siap'
-                          : 'Audio Tidak Mengandung Vokal Jelas'}
-                    </div>
-                    <p>{autoTranscribeStatus.notice}</p>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
+                {/* Real-Time Detected Lyrics Card */}
+                <div className="p-3 bg-white border-2 border-black rounded-xl space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-black uppercase text-slate-800">
-                      Hasil Lirik .LRC Otomatis (Bisa Disunting Langsung)
+                    <span className="text-xs font-black text-slate-900">
+                      Hasil Deteksi Lirik dari Sound (Real-Time)
                     </span>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setInputMode('lyrics')}
-                        className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-black rounded-md text-[11px] font-black text-slate-900"
-                      >
-                        Sunting di Mode 1
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleConvertToCodeMode}
-                        className="px-2.5 py-1 bg-[#E0F2FE] hover:bg-[#BAE6FD] border border-black rounded-md text-[11px] font-black text-slate-900"
-                      >
-                        Ubah ke Kode JSON
-                      </button>
-                    </div>
+                    {transcribeStatus === 'success' && (
+                      <span className="px-2.5 py-1 bg-emerald-100 text-emerald-950 border border-emerald-500 rounded-md text-[11px] font-black">
+                        LIRIK TERDETEKSI • {transcribeMeta.lineCount} Baris • {(transcribeMeta.detectedLanguage || 'auto').toUpperCase()} • {formatSecToMMSS(soundOnlyWindowSec)}
+                      </span>
+                    )}
                   </div>
-                  <textarea
-                    value={lyricsText}
-                    onChange={(e) => setLyricsText(e.target.value)}
-                    rows={6}
-                    spellCheck={false}
-                    placeholder="Hasil lirik ber-timestamp [mm:ss.xx] otomatis muncul di sini setelah menekan Deteksi Lirik..."
-                    className="w-full p-3 bg-white border-2 border-black rounded-xl font-mono text-xs text-slate-900 leading-relaxed"
-                  />
+
+                  {transcribeStatus === 'idle' && (
+                    <p className="text-xs font-medium text-slate-700 py-2">
+                      Unggah atau jatuhkan file audio ke Stage Preview untuk menjalankan deteksi lirik & penguncian ketikan otomatis.
+                    </p>
+                  )}
+
+                  {transcribeStatus === 'loading' && (
+                    <div className="space-y-2 py-1">
+                      <div className="flex justify-between text-xs font-bold text-slate-900">
+                        <span>{transcribeStageText || 'Mendengarkan vokal & menyusun timestamp...'}</span>
+                        <span>{transcribeProgress}%</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-slate-200 border border-black rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-200"
+                          style={{ width: `${transcribeProgress}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {(transcribeStatus === 'error' || transcribeStatus === 'no_vocals') && (
+                    <div className="p-3 bg-red-50 border-2 border-black rounded-xl text-xs text-red-950 space-y-2">
+                      <div className="font-black flex items-center gap-1.5">
+                        <ShieldAlert className="w-4 h-4 text-red-700 shrink-0" />
+                        <span>{transcribeMeta.errorCode || 'DETEKSI GAGAL'} - Lirik Dummy Diblokir</span>
+                      </div>
+                      <p className="font-medium leading-relaxed break-words">
+                        {transcribeMeta.errorMessage}
+                      </p>
+                      {transcribeMeta.providerErrors?.length > 0 && (
+                        <div className="text-[11px] font-mono bg-white/80 p-2 rounded border border-red-300 break-all">
+                          {transcribeMeta.providerErrors.join(' | ')}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => triggerSoundOnlyTranscription(audioBuffer, startOffsetSec, autoMaxClipSec, autoLanguageHint, audioFileName)}
+                          className="min-h-[44px] px-3 py-1.5 bg-black text-white rounded-lg font-black text-xs"
+                        >
+                          Coba Deteksi Ulang
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInputMode('lyrics')}
+                          className="min-h-[44px] px-3 py-1.5 bg-white border-2 border-black rounded-lg font-black text-xs text-slate-900"
+                        >
+                          Tulis Lirik Manual di Mode 1
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {transcribeStatus === 'success' && (
+                    <div className="space-y-2">
+                      {activeSoundOnlyLineText && (
+                        <div className="px-2.5 py-1.5 bg-[#050507] text-[#ff7a18] rounded-lg font-mono text-xs font-bold truncate">
+                          Vokal Aktif: {activeSoundOnlyLineText}
+                        </div>
+                      )}
+
+                      <div className="flex border-2 border-black rounded-xl overflow-hidden bg-slate-50">
+                        <div
+                          aria-hidden="true"
+                          className="select-none py-2.5 px-2 bg-slate-200 border-r border-black text-right font-mono text-xs text-slate-600 leading-[1.6] shrink-0"
+                        >
+                          {detectedLineNumbers.map((n) => (
+                            <div key={n}>{n}</div>
+                          ))}
+                        </div>
+                        <textarea
+                          value={detectedLrcText}
+                          onChange={(e) => setDetectedLrcText(e.target.value)}
+                          rows={6}
+                          spellCheck={false}
+                          className="w-full p-2.5 bg-transparent font-mono text-xs text-slate-900 focus:outline-none leading-[1.6]"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={handleCopyDetectedLrc}
+                          className="min-h-[44px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border-2 border-black rounded-lg text-xs font-black text-slate-900 inline-flex items-center gap-1.5"
+                        >
+                          {copiedDetectedLrc ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          Salin Lirik (.LRC)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleConvertToCodeMode}
+                          className="min-h-[44px] px-3 py-1.5 bg-[#E0F2FE] hover:bg-[#BAE6FD] border-2 border-black rounded-lg text-xs font-black text-slate-900 inline-flex items-center gap-1.5"
+                        >
+                          <Wand2 className="w-3.5 h-3.5" />
+                          Buka di Mode Kode
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : inputMode === 'lyrics' ? (
@@ -1169,7 +1419,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <button
                     type="button"
                     onClick={() => {
-                      setLyricsText(SAMPLE_LYRICS_PRESET);
+                      setManualLyricsText(SAMPLE_LYRICS_PRESET);
                       setSongTitle('Heart');
                       setArtist('Midnight Studio');
                       setTapCursor(0);
@@ -1217,7 +1467,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <button
                     type="button"
                     onClick={() => {
-                      setLyricsText('');
+                      setManualLyricsText('');
                       setTapCursor(0);
                     }}
                     className="min-h-[44px] px-3 py-2 bg-red-50 hover:bg-red-100 border-2 border-black rounded-lg text-xs font-extrabold text-red-900 inline-flex items-center gap-1"
@@ -1228,8 +1478,8 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 </div>
 
                 <textarea
-                  value={lyricsText}
-                  onChange={(e) => setLyricsText(e.target.value)}
+                  value={manualLyricsText}
+                  onChange={(e) => setManualLyricsText(e.target.value)}
                   rows={7}
                   spellCheck={false}
                   placeholder="Tempel lirik per baris, format [00:12.40], atau tag baris opsional seperti [zoom:1.5, glitch] Lirik spesial..."
@@ -1276,14 +1526,14 @@ export function LyricMotionView({ onBack, onShowToast }) {
                             .map((l) => ({ start: l.start, text: l.rawLyric }))
                         );
                         if (lrc) {
-                          setLyricsText(lrc);
+                          setManualLyricsText(lrc);
                           setInputMode('lyrics');
-                          notify('Lirik dari JSON disinkronkan ke tab Lirik!', 'success');
+                          notify('Lirik dari JSON disinkronkan ke Mode 1!', 'success');
                         }
                       }}
                       className="min-h-[44px] px-3 py-2 bg-emerald-100 hover:bg-emerald-200 border-2 border-black rounded-lg text-xs font-extrabold text-emerald-950"
                     >
-                      Sinkron ke Tab Lirik
+                      Sinkron ke Mode 1
                     </button>
                   )}
                 </div>
@@ -1333,11 +1583,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
             )}
           </section>
 
-          {/* Card 2: NEW Feature 1 - Text Direction */}
+          {/* Card 2: Text Direction */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-3">
             <OptionFieldHeader
               title="2. Referensi Editan via Teks (Arahan Gaya & Gerak)"
-              summary="Jelaskan gaya video yang Anda mau memakai bahasa sehari-hari untuk langsung mengatur kamera, ketikan, transisi, dan kursor."
+              summary="Jelaskan gaya video yang Anda mau memakai bahasa sehari-hari untuk mengatur kamera, ketikan, transisi, dan kursor."
               detail="Contoh: 'awal pelan zoom dekat, pas pertengahan transisi cepat & sedikit glitch, warna aksen merah crimson, kursor garis tipis, font agak besar, penutup terminal error pelan'."
             />
 
@@ -1349,7 +1599,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
               className="w-full p-3 bg-slate-50 border-2 border-black rounded-xl text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-black"
             />
 
-            {/* 6 Quick One-Click Direction Chips */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
               {TEXT_DIRECTION_CHIPS.map((chip) => {
                 const isSelected = directionText.trim() === chip.prompt.trim();
@@ -1376,7 +1625,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
               })}
             </div>
 
-            {/* Active Direction Parameters Summary */}
             <div className="p-2.5 bg-slate-50 border-2 border-black rounded-xl flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] font-black uppercase text-slate-800 mr-1">Parameter Aktif:</span>
               {parsedDirection.activeBadges.map((badge) => (
@@ -1399,12 +1647,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
             </div>
           </section>
 
-          {/* Card 3: NEW Feature 2 - Video Reference + Strict Gatekeeper */}
+          {/* Card 3: Video Reference + Strict CV Gatekeeper */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-3">
             <OptionFieldHeader
               title="3. Referensi Editan via Video (Ekstrak Gaya Code Motion)"
               summary="Unggah contoh video Code/Lyric Motion Graphic. Sistem mengecek 20 frame dan menolak video kamera/vlog biasa secara otomatis."
-              detail="Validasi mengecek keseragaman latar belakang, pola baris teks horizontal, disiplin palet kode, dan koherensi gerakan (wajib >= 62%). Jika lolos, palet warna & tempo editan video tersebut otomatis diterapkan."
+              detail="Validasi mengecek keseragaman latar belakang, pola baris teks horizontal, disiplin palet kode, dan koherensi gerakan (wajib >= 62%). Jika lolos, palet & tempo video tersebut otomatis diterapkan."
             />
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1496,12 +1744,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
             )}
           </section>
 
-          {/* Card 4: Audio + Sound-Lyric Verifier + 6 Cinema Styles */}
+          {/* Card 4: Audio Track + Verification + 6 Styles */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
             <OptionFieldHeader
-              title="4. Audio Track, Verifikasi Vokal & 6 Gaya Film Kode"
-              summary="Audio disinkronkan langsung ke frasa suara manusia (300-3400Hz) dan diverifikasi kecocokannya dengan judul serta kepadatan lirik."
-              detail="Jika Anda mengunggah audio yang tidak cocok (judul ID3/MP4 berbeda jauh, audio tanpa vokal, atau kepadatan suku kata mustahil), sistem otomatis menandai peringatan dan menahan render agar hasil tidak asal-asalan."
+              title="4. Audio Track, Start Offset & 6 Gaya Film Kode"
+              summary="Audio disinkronkan presisi ke frasa vokal/timestamp. Pilih aspek rasio serta salah satu dari 6 gaya visual film kode."
+              detail="Pada Mode 1, kecocokan audio & lirik diaudit melalui header ID3/MP4 dan pita vokal 300-3400Hz. Pada Mode 2, lirik langsung dideteksi dari audio ini."
             />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1512,11 +1760,15 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <button
                       type="button"
                       onClick={() => {
+                        transcribeAbortRef.current?.abort();
                         setAudioRawBytes(null);
                         setAudioBuffer(null);
                         setAudioFileName('');
                         setStartOffsetInput('00:00');
-                        notify('Audio dihapus, kembali ke mode visual sunyi.', 'info');
+                        setDetectedLyricsLines([]);
+                        setDetectedLrcText('');
+                        setTranscribeStatus('idle');
+                        notify('Audio dihapus.', 'info');
                       }}
                       className="text-xs font-bold text-red-700 hover:underline inline-flex items-center gap-1"
                     >
@@ -1535,7 +1787,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <Upload className="w-4 h-4 shrink-0" />
                   <span className="truncate">
                     {isDecodingAudio
-                      ? 'Menganalisis Beat & Vokal...'
+                      ? 'Menganalisis Audio...'
                       : audioFileName || 'Pilih .MP3 / .WAV / .M4A / .OGG'}
                   </span>
                 </button>
@@ -1592,13 +1844,14 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 ) : (
                   <p className="text-[11px] font-medium text-emerald-950 bg-emerald-100 border border-emerald-400 rounded-md px-2 py-1">
-                    Vocal-Phrase Auto-Alignment mengikuti masuk-keluarnya vokal penyanyi!
+                    {inputMode === 'sound-only'
+                      ? 'Durasi & ketikan terkunci presisi pada audio klip.'
+                      : 'Vocal-Phrase Alignment aktif mengikuti vokal penyanyi.'}
                   </p>
                 )}
               </div>
             </div>
 
-            {/* Sound <-> Lyrics Verification Status Card (Mode 1) */}
             {audioBuffer && inputMode === 'lyrics' && (
               <div
                 className={`p-3 rounded-xl border-2 border-black text-xs space-y-1.5 ${
@@ -1617,7 +1870,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </div>
             )}
 
-            {/* Aspect ratio */}
             <div>
               <OptionFieldHeader
                 title="Aspek Rasio & Resolusi Export 1080p"
@@ -1641,11 +1893,10 @@ export function LyricMotionView({ onBack, onShowToast }) {
               </div>
             </div>
 
-            {/* 6 Anti-Slop Cinema Code Styles */}
             <div>
               <OptionFieldHeader
                 title="6 Variasi Gaya Film Kode (Zero AI Slop)"
-                summary="Tema warna IDE sinematik yang menentukan tampilan syntax highlighting, warna latar kanvas, dan gaya kursor dasar."
+                summary="Tema warna IDE sinematik yang menentukan warna latar kanvas, pewarnaan sintaks, dan karakter kursor."
               />
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {CINEMA_CODE_STYLES.map((style) => {
@@ -1679,7 +1930,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
             </div>
           </section>
 
-          {/* Card 5: NEW Feature 4 - Kustomisasi Lanjutan (Studio Pro Controls) */}
+          {/* Card 5: Pro Controls */}
           <section className="bg-white border-2 border-black rounded-2xl p-4 sm:p-5 shadow-[4px_4px_0px_#000] space-y-4">
             <button
               type="button"
@@ -1692,7 +1943,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <span>5. Kustomisasi Lanjutan (Studio Pro Controls)</span>
                 </h2>
                 <p className="text-[11px] font-medium text-slate-700 mt-0.5">
-                  Atur transisi baris, tata letak editor, kursor, fisika pegas kamera, elemen layar, dan isi Terminal Outro sesuka hati.
+                  Atur transisi baris, tata letak editor, kursor, fisika pegas kamera, elemen layar, dan Terminal Outro.
                 </p>
               </div>
               {proOpen ? <ChevronUp className="w-5 h-5 shrink-0" /> : <ChevronDown className="w-5 h-5 shrink-0" />}
@@ -1705,7 +1956,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <OptionFieldHeader
                       title="Gaya Transisi Baris"
                       summary="Cara perpindahan kamera & teks saat memasuki baris kode baru."
-                      detail="Smooth Camera Glide (pegas mulus), Snap Cut (potongan tegas), Zoom-In Focus (dorong ke baris baru), Glitch Shift (geser kromatik mikro), Vertical Mask (masuk vertikal bergaya Apple Keynote)."
+                      detail="Smooth Camera Glide (pegas mulus), Snap Cut (potongan tegas), Zoom-In Focus (dorong ke baris baru), Glitch Shift (geser kromatik mikro), Vertical Mask (masuk vertikal)."
                     />
                     <select
                       value={effectiveStudioOptions.transitionStyle}
@@ -1722,7 +1973,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <OptionFieldHeader
                       title="Tata Letak Panggung Kode"
                       summary="Bingkai IDE penuh atau tampilan tipografi kode tanpa border."
-                      detail="Full IDE menampilkan border jendela & minimap saat zoom-out; Clean Frameless menghilangkan border; Split Diff memberi tanda +/- ala Git; Floating Glass memberi panel transparan modern."
+                      detail="Full IDE menampilkan border jendela & minimap saat zoom-out; Clean Frameless menghilangkan border; Split Diff memberi tanda +/-; Floating Glass memberi panel transparan."
                     />
                     <select
                       value={effectiveStudioOptions.layoutVariant}
@@ -1739,7 +1990,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <OptionFieldHeader
                       title="Gaya Kursor Ketik"
                       summary="Bentuk penunjuk aktif yang bergerak mengikuti huruf demi huruf."
-                      detail="Amber Block memunculkan kotak blok solid; Thin Bar memberi garis tipis klasik; Underline meletakkan garis bawah; Minimal Pulse berkedip halus."
+                      detail="Amber Block memunculkan kotak blok solid; Thin Bar memberi garis tipis; Underline meletakkan garis bawah; Minimal Pulse berkedip halus."
                     />
                     <select
                       value={effectiveStudioOptions.cursorStyle}
@@ -1756,7 +2007,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     <OptionFieldHeader
                       title="Mode Outro Penutup"
                       summary="Animasi terminal eksekusi di bagian akhir lagu."
-                      detail="Terminal Error Klasik menjalankan file lalu menampilkan pesan error puitis; Melancholy Trace menambah nuansa lambat; Clean Exit berakhir dengan kode status 0; Silent Fade menghilang tenang."
+                      detail="Terminal Error Klasik menjalankan file lalu menampilkan pesan error puitis; Melancholy Trace menambah nuansa lambat; Clean Exit status 0; Silent Fade menghilang tenang."
                     />
                     <select
                       value={effectiveStudioOptions.outroStyle}
@@ -1770,12 +2021,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 </div>
 
-                {/* Sliders */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
                     <OptionFieldHeader
                       title={`Kecepatan Ketik (${Number(effectiveStudioOptions.typingSpeedMultiplier).toFixed(2)}x)`}
-                      summary="Mempercepat atau memperlambat ketikan karakter di dalam durasi tiap baris."
+                      summary="Mempercepat atau memperlambat ketikan (di Mode 2 otomatis mengikuti tempo vokal)."
                     />
                     <input
                       type="range"
@@ -1791,7 +2041,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
                     <OptionFieldHeader
                       title={`Kehalusan Pegas Kamera (${Math.round(effectiveStudioOptions.cameraSmoothness * 100)}%)`}
-                      summary="Nilai rendah membuat kamera sigap mengikuti beat; nilai tinggi memberi luncuran sinematik lambat."
+                      summary="Nilai rendah membuat kamera sigap mengikuti beat; nilai tinggi memberi luncuran lambat."
                     />
                     <input
                       type="range"
@@ -1807,12 +2057,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
                     <OptionFieldHeader
                       title={`Skala Ukuran Font (${Number(effectiveStudioOptions.fontScale).toFixed(2)}x)`}
-                      summary="Mengatur ukuran huruf kode tanpa mengorbankan ketajaman resolusi 1080p."
+                      summary="Mengatur ukuran huruf kode dengan smart token wrap agar aman di tepi layar."
                     />
                     <input
                       type="range"
                       min="0.80"
-                      max="1.40"
+                      max="1.35"
                       step="0.05"
                       value={effectiveStudioOptions.fontScale}
                       onChange={(e) => setProControls((p) => ({ ...p, fontScale: Number(e.target.value) }))}
@@ -1823,7 +2073,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <div className="p-3 bg-slate-50 border-2 border-black rounded-xl">
                     <OptionFieldHeader
                       title={`Beat Zoom & Glow Kursor (${Math.round(effectiveStudioOptions.beatZoomStrength * 100)}% / ${Math.round(effectiveStudioOptions.cursorGlowIntensity * 100)}%)`}
-                      summary="Mengatur denyut zoom kecil saat bass masuk serta seberapa terang cahaya lokal di sekitar kursor."
+                      summary="Mengatur denyut skala saat bass masuk dan cahaya lokal di sekitar kursor."
                     />
                     <div className="space-y-1.5">
                       <input
@@ -1850,7 +2100,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 </div>
 
-                {/* Element Toggles */}
                 <div>
                   <OptionFieldHeader
                     title="Elemen Visual Layar"
@@ -1881,7 +2130,6 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   </div>
                 </div>
 
-                {/* Terminal Outro Customization */}
                 <div className="p-3 bg-slate-50 border-2 border-black rounded-xl space-y-2.5">
                   <OptionFieldHeader
                     title="Kustomisasi Terminal Outro (Opsional)"
@@ -1916,7 +2164,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
           </section>
         </div>
 
-        {/* Right Column: Live Stage Preview + Transport + 1080p Exporter */}
+        {/* Right Column: Live Stage Preview + Unobstructed Controls + 1080p Exporter */}
         <div className="lg:col-span-5 space-y-5 min-w-0 lg:sticky lg:top-4">
           <section
             onDragOver={(e) => {
@@ -1957,33 +2205,13 @@ export function LyricMotionView({ onBack, onShowToast }) {
               {isDragOverStage && (
                 <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center text-white p-4 text-center">
                   <Upload className="w-8 h-8 text-[#ff7a18] mb-2" />
-                  <p className="text-sm font-black">Lepas audio untuk audit vokal & sinkron Film Kode</p>
+                  <p className="text-sm font-black">Lepas audio di sini untuk sinkron otomatis</p>
                 </div>
               )}
             </div>
 
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-800">
-                <span>{formatSecToMMSS(currentTime)}</span>
-                <span>{formatSecToMMSS(totalDurationSec)}</span>
-              </div>
-
-              <input
-                type="range"
-                min={0}
-                max={totalDurationSec}
-                step={0.05}
-                value={Math.min(currentTime, totalDurationSec)}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  currentTimeRef.current = val;
-                  setCurrentTime(val);
-                  if (isPlaying) startLiveAudioFrom(val);
-                }}
-                aria-label="Timeline video"
-                className="w-full accent-black cursor-pointer"
-              />
-
+            {/* Placed above scrubber & export so floating mobile avatar bottom-left NEVER touches -5d */}
+            <div className="space-y-3">
               <div className="grid grid-cols-4 gap-2">
                 <button
                   type="button"
@@ -2029,6 +2257,29 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 </button>
               </div>
 
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-800">
+                  <span>{formatSecToMMSS(currentTime)}</span>
+                  <span>{formatSecToMMSS(totalDurationSec)}</span>
+                </div>
+
+                <input
+                  type="range"
+                  min={0}
+                  max={totalDurationSec}
+                  step={0.05}
+                  value={Math.min(currentTime, totalDurationSec)}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    currentTimeRef.current = val;
+                    setCurrentTime(val);
+                    if (isPlaying) startLiveAudioFrom(val);
+                  }}
+                  aria-label="Timeline video"
+                  className="w-full accent-black cursor-pointer"
+                />
+              </div>
+
               <p className="text-[11px] font-medium text-slate-600 text-center">
                 Pintasan: Spasi (Play/Pause), Panah Kiri/Kanan (+/- 5d), R (Reset), F (Fullscreen)
               </p>
@@ -2038,11 +2289,11 @@ export function LyricMotionView({ onBack, onShowToast }) {
               {!isExporting ? (
                 <button
                   type="button"
-                  disabled={isAudioRejected}
+                  disabled={isAudioRejected || isSoundOnlyNotReady}
                   onClick={handleGenerateVideo1080p}
                   className={`w-full min-h-[48px] px-4 py-3 border-2 border-black rounded-xl text-sm font-black flex items-center justify-center gap-2 transition-all ${
-                    isAudioRejected
-                      ? 'bg-red-100 text-red-900 cursor-not-allowed opacity-85'
+                    isAudioRejected || isSoundOnlyNotReady
+                      ? 'bg-slate-200 text-slate-700 cursor-not-allowed'
                       : 'bg-[#050507] hover:bg-slate-900 text-[#ff7a18] shadow-[4px_4px_0px_#ff7a18] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none'
                   }`}
                 >
@@ -2050,7 +2301,9 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   <span>
                     {isAudioRejected
                       ? 'Perbaiki Kecocokan Audio & Lirik Dulu'
-                      : `Generate Video HD 1080p (${aspectSpec.width}x${aspectSpec.height})`}
+                      : isSoundOnlyNotReady
+                        ? 'Menunggu Deteksi Lirik dari Sound...'
+                        : `Generate Video HD 1080p (${aspectSpec.width}x${aspectSpec.height})`}
                   </span>
                 </button>
               ) : (

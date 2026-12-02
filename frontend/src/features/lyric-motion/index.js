@@ -4,7 +4,13 @@ export { SUPPORTED_CODE_LANGUAGES, compileLyricsToCodeProgram, compileChoreograp
 export { TEXT_DIRECTION_CHIPS, parseEditReferenceText, parseInlineLineDirectives } from './textDirectionEngine.js';
 export { scoreReferenceFrames, analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
 export { extractAudioMetadata, detectVocalSegments, countLyricsSyllables, verifySoundMatchesLyrics } from './audioLyricVerifier.js';
-export { encodeAudioSegmentToWavBase64, formatTranscribedLinesToLrc, refineTranscribedLinesWithVad, transcribeSoundToLyrics } from './audioTranscriber.js';
+export {
+  MAX_CHUNK_SEC,
+  TRANSCRIBE_SAMPLE_RATE,
+  encodeAudioSegmentToMonoWavBase64,
+  formatTranscribedLinesToLrc,
+  autoDetectLyricsFromAudio
+} from './audioAutoTranscribe.js';
 export { bakeCameraTrajectory, sampleCameraAtTime, stepSpringScalar } from './cameraRig.js';
-export { CINEMA_CODE_STYLES, MOTION_PRESETS, renderSceneFrame } from './sceneRenderers.js';
+export { CINEMA_CODE_STYLES, MOTION_PRESETS, computeSafeCodeBounds, wrapTokensToVisualRows, renderSceneFrame } from './sceneRenderers.js';
 export { ASPECT_RATIO_PRESETS, EXPORT_CONFIG, exportKineticVideo1080p } from './videoExporter.js';

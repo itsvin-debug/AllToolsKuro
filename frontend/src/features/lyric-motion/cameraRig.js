@@ -4,18 +4,15 @@ import { computeLineTypingProgress } from './lyricToCodeCompiler.js';
 import { sampleAudioTelemetryAtTime } from './audioAnalyzer.js';
 
 export const CANONICAL_CODE_METRICS = Object.freeze({
-  fontSize: 34,
-  charAdvance: 20.4,
-  lineHeight: 54,
-  gutterWidth: 74,
-  originX: 112,
+  fontSize: 30,
+  charAdvance: 18.0,
+  lineHeight: 46,
+  gutterWidth: 56,
+  originX: 84,
   typingFocusAnchorX: 540,
   cursorLookAheadX: SKILL_CAMERA_CONFIG.cursorLookAheadPx
 });
 
-/**
- * Under/critically-damped scalar spring step at fixed 120Hz sub-step delta.
- */
 export function stepSpringScalar(pos, vel, target, stiffness = 54, damping = 12.5, dt = 1 / 120) {
   const safeDt = clamp(dt, 1 / 240, 1 / 30);
   const k = clamp(Number(stiffness) || 54, 28, 95);
@@ -28,14 +25,15 @@ export function stepSpringScalar(pos, vel, target, stiffness = 54, damping = 12.
 
 function findTypingTargetAtTime(program, timeSec, tempoMultiplier, studioOptions = {}) {
   const lines = program?.lines || [];
-  const baseZoom = clamp(Number(studioOptions.cameraZoomBase) || SKILL_CAMERA_CONFIG.zoomTyping, 0.95, 1.78);
+  // Keep typing zoom crisp & balanced (1.02 - 1.24) so wrapped lines sit inside portrait margins comfortably
+  const requestedBase = clamp(Number(studioOptions.cameraZoomBase) || 1.14, 0.92, 1.38);
   const autoCutAngles = studioOptions.autoCutAngles !== false;
   const customSpeedScale = clamp(Number(studioOptions.typingSpeedMultiplier) || 1.0, 0.45, 2.2);
-  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.45);
+  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.4);
   const transitionStyle = studioOptions.transitionStyle || 'camera-glide';
 
   if (lines.length === 0) {
-    return { targetX: 0, targetY: 0, targetZoom: baseZoom, activeIdx: 0, cursorCols: 0 };
+    return { targetX: 0, targetY: 0, targetZoom: requestedBase, activeIdx: 0, cursorCols: 0 };
   }
 
   let activeIdx = 0;
@@ -50,28 +48,24 @@ function findTypingTargetAtTime(program, timeSec, tempoMultiplier, studioOptions
   const activeLine = lines[activeIdx];
   const progress = computeLineTypingProgress(activeLine, timeSec, tempoMultiplier, customSpeedScale);
   const lineStep = CANONICAL_CODE_METRICS.lineHeight * fontScale;
-  const charStep = CANONICAL_CODE_METRICS.charAdvance * fontScale;
-  const cursorXInDoc = CANONICAL_CODE_METRICS.originX + progress.visibleChars * charStep;
   const cursorYInDoc = activeIdx * lineStep;
 
-  const targetX = Math.max(
-    0,
-    cursorXInDoc + CANONICAL_CODE_METRICS.cursorLookAheadX - CANONICAL_CODE_METRICS.typingFocusAnchorX
-  );
+  // Keep left code edge locked inside safe margin (`targetX >= 0`, no left-edge drift)
+  const targetX = 0;
   const targetY = cursorYInDoc;
 
-  let targetZoom = baseZoom;
+  let targetZoom = requestedBase;
   if (autoCutAngles) {
-    const bias = activeLine.zoomBias || 1.0;
-    const lengthAdjustment = activeLine.charCount > 44 ? 0.90 : activeLine.charCount < 20 ? 1.06 : 1.0;
-    targetZoom = clamp(baseZoom * bias * lengthAdjustment, 0.95, 1.75);
+    const bias = clamp(activeLine.zoomBias || 1.0, 0.92, 1.08);
+    const lengthAdj = activeLine.charCount > 44 ? 0.94 : activeLine.charCount < 20 ? 1.05 : 1.0;
+    targetZoom = clamp(requestedBase * bias * lengthAdj, 0.92, 1.26);
   }
 
   const lineTransition = activeLine.lineTransition || transitionStyle;
   if (lineTransition === 'zoom-focus') {
     const lineAge = Math.max(0, timeSec - activeLine.start);
     if (lineAge < 0.45) {
-      targetZoom *= 1.06;
+      targetZoom = clamp(targetZoom * 1.05, 0.92, 1.3);
     }
   }
 
@@ -85,7 +79,7 @@ function findTypingTargetAtTime(program, timeSec, tempoMultiplier, studioOptions
 }
 
 /**
- * Bakes a 120Hz deterministic spring trajectory driven by `studioOptions` smoothness, zoom, and outro.
+ * Bakes a deterministic 120Hz spring camera trajectory locked strictly to line transitions and outro pull-back.
  */
 export function bakeCameraTrajectory({
   program,
@@ -97,20 +91,16 @@ export function bakeCameraTrajectory({
   const hz = SKILL_CAMERA_CONFIG.substepHz;
   const dt = 1 / hz;
   const totalDuration = Math.max(2, Number(program?.totalDurationSec) || 14);
-  const contentEnd = Math.min(totalDuration - 0.8, Number(program?.contentEndSec) || totalDuration * 0.86);
+  const contentEnd = Math.min(totalDuration - 0.6, Number(program?.contentEndSec) || totalDuration * 0.86);
   const frameCount = Math.max(2, Math.ceil(totalDuration * hz) + 1);
 
   const smoothness = clamp(Number(studioOptions.cameraSmoothness ?? 0.58), 0.1, 0.92);
   const transitionStyle = studioOptions.transitionStyle || 'camera-glide';
-  const baseStiffness = transitionStyle === 'snap-cut'
-    ? 86
-    : lerp(78, 36, smoothness);
-  const baseDamping = transitionStyle === 'snap-cut'
-    ? 16
-    : lerp(14.5, 11.2, smoothness);
+  const baseStiffness = transitionStyle === 'snap-cut' ? 86 : lerp(78, 36, smoothness);
+  const baseDamping = transitionStyle === 'snap-cut' ? 16 : lerp(14.5, 11.2, smoothness);
 
-  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.45);
-  const zoomStart = clamp(Number(studioOptions.cameraZoomBase) || SKILL_CAMERA_CONFIG.zoomTyping, 0.95, 1.78);
+  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.4);
+  const zoomStart = clamp(Number(studioOptions.cameraZoomBase) || 1.14, 0.92, 1.38);
 
   const camX = new Float32Array(frameCount);
   const camY = new Float32Array(frameCount);
@@ -121,7 +111,7 @@ export function bakeCameraTrajectory({
   let sz = { pos: zoomStart * 0.96, vel: 0 };
 
   const mergedOpts = { ...studioOptions, autoCutAngles };
-  const outroSpan = Math.max(1.2, totalDuration - contentEnd);
+  const outroSpan = Math.max(1.0, totalDuration - contentEnd);
   const lineStep = CANONICAL_CODE_METRICS.lineHeight * fontScale;
   const outroCenterY = Math.max(0, ((program?.lines?.length || 4) - 1) * lineStep * 0.48);
 
@@ -138,7 +128,7 @@ export function bakeCameraTrajectory({
     if (t >= contentEnd) {
       const outroProgress = clamp((t - contentEnd) / (outroSpan * 0.72), 0, 1);
       const pullEase = easeInOutCubic(outroProgress);
-      targetX = lerp(typing.targetX, 0, pullEase);
+      targetX = 0;
       targetY = lerp(typing.targetY, outroCenterY, pullEase);
       targetZoom = lerp(typing.targetZoom, SKILL_CAMERA_CONFIG.zoomOutro, pullEase);
     }
@@ -147,9 +137,9 @@ export function bakeCameraTrajectory({
     sy = stepSpringScalar(sy.pos, sy.vel, targetY, baseStiffness, baseDamping, dt);
     sz = stepSpringScalar(sz.pos, sz.vel, targetZoom, Math.max(36, baseStiffness * 0.85), baseDamping, dt);
 
-    camX[i] = sx.pos;
+    camX[i] = Math.max(0, sx.pos);
     camY[i] = sy.pos;
-    camZoom[i] = clamp(sz.pos, 0.72, 1.9);
+    camZoom[i] = clamp(sz.pos, 0.78, 1.45);
   }
 
   return {
@@ -164,12 +154,9 @@ export function bakeCameraTrajectory({
   };
 }
 
-/**
- * Samples baked camera state at `timeSec` with configurable beat-sync breathing.
- */
 export function sampleCameraAtTime(trajectory, timeSec, audio = null) {
   if (!trajectory || !trajectory.frameCount) {
-    return { camX: 0, camY: 0, camZoom: 1.35, outroProgress: 0 };
+    return { camX: 0, camY: 0, camZoom: 1.08, outroProgress: 0 };
   }
 
   const safeT = clamp(Number(timeSec) || 0, 0, trajectory.durationSec);
@@ -178,7 +165,7 @@ export function sampleCameraAtTime(trajectory, timeSec, audio = null) {
   const idx1 = clamp(idx0 + 1, 0, trajectory.frameCount - 1);
   const frac = floatIdx - idx0;
 
-  const camX = lerp(trajectory.camX[idx0], trajectory.camX[idx1], frac);
+  const camX = Math.max(0, lerp(trajectory.camX[idx0], trajectory.camX[idx1], frac));
   const camY = lerp(trajectory.camY[idx0], trajectory.camY[idx1], frac);
   const baseZoom = lerp(trajectory.camZoom[idx0], trajectory.camZoom[idx1], frac);
 
@@ -188,8 +175,8 @@ export function sampleCameraAtTime(trajectory, timeSec, audio = null) {
 
   const strength = clamp(Number(trajectory.beatZoomStrength ?? 0.35), 0, 1);
   const energy = clamp((audio?.bass || 0) * 0.65 + (audio?.beatImpulse || 0) * 0.35, 0, 1);
-  const microBreath = outroProgress > 0.35 ? 0 : (0.004 + energy * 0.042 * strength) * (1 - outroProgress);
-  const camZoom = clamp(baseZoom * (1 + microBreath), 0.72, 1.95);
+  const microBreath = outroProgress > 0.35 ? 0 : (0.003 + energy * 0.032 * strength) * (1 - outroProgress);
+  const camZoom = clamp(baseZoom * (1 + microBreath), 0.78, 1.48);
 
   return {
     camX,

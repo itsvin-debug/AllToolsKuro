@@ -519,9 +519,13 @@ export function computeLineTypingProgress(line, timeSec, tempoMultiplier = 1, cu
     return { visibleChars: 0, isTyping: false, typingDone: true, lastCharAgeSec: 1 };
   }
 
-  const speedFactor = clamp((tempoMultiplier || 1) * (customSpeedScale || 1) * (line.speedMultiplier || 1), 0.45, 2.2);
+  const speedFactor = line.lockExactTiming
+    ? clamp(customSpeedScale || 1, 0.75, 1.35)
+    : clamp((tempoMultiplier || 1) * (customSpeedScale || 1) * (line.speedMultiplier || 1), 0.45, 2.2);
   const cueSpan = Math.max(0.35, line.end - line.start);
-  const typingFillRatio = line.isComment ? 0.9 : clamp(0.82 / speedFactor, 0.42, 0.9);
+  const typingFillRatio = line.lockExactTiming
+    ? 0.88
+    : (line.isComment ? 0.9 : clamp(0.82 / speedFactor, 0.42, 0.9));
   const typingDuration = Math.max(0.24, cueSpan * typingFillRatio);
   const elapsed = timeSec - line.start;
 
@@ -620,6 +624,7 @@ export function compileLyricsToCodeProgram({
   theme = 'oled-vscode-amber',
   vocalSegments = null,
   hasManualTimestamps = false,
+  lockExactCueTimestamps = false,
   customFileName = '',
   customErrorMessage = '',
   customFinalComment = '',
@@ -630,7 +635,20 @@ export function compileLyricsToCodeProgram({
   const fileName = slugifyFileName(songTitle, safeLang, customFileName);
 
   const rawCues = Array.isArray(cues) ? cues : [];
-  const alignedCues = !hasManualTimestamps && Array.isArray(vocalSegments) && vocalSegments.length > 0
+  if (rawCues.length === 0) {
+    return {
+      fileName,
+      language: safeLang,
+      theme,
+      lines: [],
+      terminalOutro: null,
+      contentEndSec: 0,
+      totalDurationSec: Math.max(2, Number(totalDurationSec) || 10)
+    };
+  }
+
+  const preserveTimestamps = Boolean(hasManualTimestamps || lockExactCueTimestamps || rawCues[0]?.source === 'auto-transcribed');
+  const alignedCues = !preserveTimestamps && Array.isArray(vocalSegments) && vocalSegments.length > 0
     ? alignCuesWithVocalSegments(rawCues, vocalSegments, totalDurationSec)
     : rawCues;
 
@@ -639,43 +657,48 @@ export function compileLyricsToCodeProgram({
 
   const lines = [];
 
-  // Line 0: Poetic header comment
-  const headerStart = 0;
-  const firstCueStart = alignedCues[0]?.start ?? 0.9;
-  const headerEnd = Math.max(0.85, Math.min(1.6, firstCueStart > 0.7 ? firstCueStart - 0.1 : 1.0));
+  // Header & Import precede Cue 0 without shifting explicit or auto-transcribed timestamps
+  const firstCueStart = Math.max(0, Number(alignedCues[0]?.start) || 0);
+  const headerEnd = preserveTimestamps
+    ? Math.max(0.25, Math.min(0.9, firstCueStart > 0.35 ? firstCueStart * 0.55 : 0.4))
+    : Math.max(0.85, Math.min(1.6, firstCueStart > 0.7 ? firstCueStart - 0.1 : 1.0));
   const headerText = safeLang === 'python'
     ? `# ${fileName} - ${songTitle} · ${artist}`
     : `/** ${fileName} - ${songTitle} · ${artist} */`;
 
   lines.push({
     id: 'code_header',
-    start: headerStart,
+    start: 0,
     end: headerEnd,
     isHeader: true,
     isComment: true,
+    lockExactTiming: preserveTimestamps,
     rawLyric: `${songTitle} - ${artist}`,
     zoomBias: 0.94,
     pauseAfter: 0.08,
     tokens: [{ text: headerText, type: 'comment' }]
   });
 
-  // Line 1: Meaningful poetic import statement (never `from if_val`)
-  const importStart = Number((headerEnd * 0.52).toFixed(3));
-  const importEnd = Number((importStart + 0.95).toFixed(3));
+  const importStart = preserveTimestamps ? Math.min(0.12, headerEnd * 0.4) : Number((headerEnd * 0.52).toFixed(3));
+  const importEnd = preserveTimestamps
+    ? Math.max(importStart + 0.25, Math.min(firstCueStart > 0.2 ? firstCueStart : 0.95, 1.0))
+    : Number((importStart + 0.95).toFixed(3));
   lines.push({
     id: 'code_import',
     start: importStart,
     end: importEnd,
     isImport: true,
+    lockExactTiming: preserveTimestamps,
     rawLyric: 'import',
     zoomBias: 0.98,
     pauseAfter: 0.1,
     tokens: buildImportTokens(safeLang, symbol, moduleName)
   });
 
-  const lyricAnchorOffset = firstCueStart < 1.25 ? 1.25 - firstCueStart : 0;
+  // Never push start timestamps forward when locked to audio/LRC timestamps
+  const lyricAnchorOffset = preserveTimestamps ? 0 : (firstCueStart < 1.25 ? 1.25 - firstCueStart : 0);
 
-  let prevEnd = importEnd;
+  let prevEnd = preserveTimestamps ? 0 : importEnd;
   let patternCursor = 0;
 
   for (let i = 0; i < alignedCues.length; i += 1) {
@@ -683,21 +706,23 @@ export function compileLyricsToCodeProgram({
     const parsedLine = parseInlineLineDirectives(cue.text);
     const cleanText = parsedLine.cleanText || cue.text;
 
-    const start = Number((cue.start + lyricAnchorOffset).toFixed(3));
-    const end = Number(Math.max(start + 0.72, cue.end + lyricAnchorOffset).toFixed(3));
+    const start = Number((Math.max(0, Number(cue.start) || 0) + lyricAnchorOffset).toFixed(3));
+    const end = Number(Math.max(start + 0.55, (Number(cue.end) || (start + 2.4)) + lyricAnchorOffset).toFixed(3));
     const gap = start - prevEnd;
 
-    if (gap >= SKILL_CAMERA_CONFIG.pauseThresholdSec || (cue.gapBefore && gap >= 1.0)) {
-      const commentStart = Number((prevEnd + 0.15).toFixed(3));
-      const commentEnd = Number(Math.max(commentStart + 0.55, start - 0.15).toFixed(3));
+    const gapThreshold = preserveTimestamps ? 1.5 : SKILL_CAMERA_CONFIG.pauseThresholdSec;
+    if (i > 0 && (gap > gapThreshold || (cue.gapBefore && gap >= 1.0))) {
+      const commentStart = Number((prevEnd + 0.12).toFixed(3));
+      const commentEnd = Number(Math.max(commentStart + 0.45, start - 0.12).toFixed(3));
       lines.push({
         id: `code_pause_${i}`,
         start: commentStart,
         end: commentEnd,
         isComment: true,
+        lockExactTiming: preserveTimestamps,
         rawLyric: '...',
         zoomBias: 0.95,
-        pauseAfter: 0.15,
+        pauseAfter: 0.12,
         tokens: [{ text: `${prefix} ...........`, type: 'comment' }]
       });
     }
@@ -714,6 +739,7 @@ export function compileLyricsToCodeProgram({
       start,
       end,
       rawLyric: cleanText,
+      lockExactTiming: preserveTimestamps,
       zoomBias: parsedLine.zoomOverride || defaultBias,
       glitchBoost: parsedLine.glitchBoost,
       lineAccentColor: parsedLine.colorOverride || null,
@@ -726,11 +752,23 @@ export function compileLyricsToCodeProgram({
     prevEnd = end;
   }
 
-  const lastContentEnd = Math.max(prevEnd, totalDurationSec + lyricAnchorOffset);
-  const outroDuration = outroStyle === 'silent-fade'
-    ? 2.2
-    : Math.max(2.6, Math.min(5.2, lastContentEnd * SKILL_CAMERA_CONFIG.outroRatio));
-  const computedTotalDuration = Number((lastContentEnd + outroDuration).toFixed(3));
+  const lastCueEnd = lines[lines.length - 1]?.end || 6;
+  let contentEndSec;
+  let computedTotalDuration;
+
+  if (preserveTimestamps && Number(totalDurationSec) > 0) {
+    // Respect exact uploaded clip duration cleanly without inflating to fake 00:30
+    const clipDur = Math.max(2, Number(totalDurationSec));
+    const tailReserve = Math.max(1.4, Math.min(3.4, clipDur * 0.13));
+    contentEndSec = Number(Math.min(lastCueEnd, Math.max(1.2, clipDur - tailReserve)).toFixed(3));
+    computedTotalDuration = Number(Math.max(clipDur, lastCueEnd + 1.2).toFixed(3));
+  } else {
+    contentEndSec = Number(Math.max(lastCueEnd, totalDurationSec + lyricAnchorOffset).toFixed(3));
+    const outroDuration = outroStyle === 'silent-fade'
+      ? 2.2
+      : Math.max(2.6, Math.min(5.2, contentEndSec * SKILL_CAMERA_CONFIG.outroRatio));
+    computedTotalDuration = Number((contentEndSec + outroDuration).toFixed(3));
+  }
 
   const enrichedLines = lines.map(enrichLineMetrics);
   const terminalOutro = buildTerminalOutro({
@@ -750,7 +788,7 @@ export function compileLyricsToCodeProgram({
     theme,
     lines: enrichedLines,
     terminalOutro,
-    contentEndSec: Number(lastContentEnd.toFixed(3)),
+    contentEndSec,
     totalDurationSec: computedTotalDuration
   };
 }

@@ -37,6 +37,440 @@ const DYNAMIC_TOOL_KEYWORDS = Array.from(
   )
 );
 
+const WHISPER_HALLUCINATION_RE = /^(thanks?\s+(you\s+)?for\s+watching|please\s+subscribe|subscribe\b|mbc\b|amara\.org|sous-titres|sottotitoli|subtitles\s+by|\.+|\s*)$/i;
+
+function sanitizeEnvSecret(val) {
+  if (!val) return '';
+  return String(val).replace(/[\s\r\n\u200B-\u200D\uFEFF"'`]/g, '').trim();
+}
+
+function resolveGroqKey() {
+  const key = sanitizeEnvSecret(process.env.GROQ_API_KEY);
+  return key.length > 10 ? key : '';
+}
+
+function resolveCleanGeminiKey() {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.AI_GEMINIKURO_KEY
+  ];
+  for (const val of candidates) {
+    const clean = sanitizeEnvSecret(val);
+    if (clean.length > 10) return clean;
+  }
+  return '';
+}
+
+function redactSecrets(text, extraSecrets = []) {
+  let out = String(text || '');
+  for (const s of extraSecrets) {
+    if (s && s.length >= 6) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out
+    .replace(/gsk_[a-zA-Z0-9_-]{8,}/g, '[REDACTED_GROQ]')
+    .replace(/AIza[a-zA-Z0-9_-]{8,}/g, '[REDACTED_GEMINI]');
+}
+
+function isWhisperHallucination(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return true;
+  if (WHISPER_HALLUCINATION_RE.test(clean)) return true;
+  // Filter single-character or non-alphanumeric symbol spam
+  if (/^[^\p{L}\p{N}]+$/u.test(clean)) return true;
+  if (/^(.)\1{5,}$/.test(clean.replace(/\s+/g, ''))) return true;
+  return false;
+}
+
+/**
+ * Groups Whisper word-level or segment-level timestamps into natural lyric phrase lines
+ * using inter-word pause thresholds (>= 0.45s), max words per line (6-8), and punctuation.
+ */
+export function groupWhisperWordsToLines(words = [], segments = [], durationSec = 30) {
+  const safeMaxDur = Math.max(1, Number(durationSec) || 30);
+  const grouped = [];
+
+  if (Array.isArray(words) && words.length > 0) {
+    let bucket = [];
+    const flushBucket = () => {
+      if (bucket.length === 0) return;
+      const joined = bucket.map((w) => String(w.word || w.text || '').trim()).filter(Boolean).join(' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+      if (!isWhisperHallucination(joined)) {
+        const rawStart = Math.max(0, Number(bucket[0].start) || 0);
+        const rawEnd = Math.min(safeMaxDur, Math.max(rawStart + 0.45, Number(bucket[bucket.length - 1].end) || (rawStart + 1.2)));
+        grouped.push({
+          start: Number(rawStart.toFixed(3)),
+          end: Number(rawEnd.toFixed(3)),
+          text: joined,
+          confidence: 0.92
+        });
+      }
+      bucket = [];
+    };
+
+    for (let i = 0; i < words.length; i += 1) {
+      const curr = words[i];
+      const wText = String(curr?.word ?? curr?.text ?? '').trim();
+      if (!wText) continue;
+
+      if (bucket.length > 0) {
+        const prev = bucket[bucket.length - 1];
+        const gap = (Number(curr.start) || 0) - (Number(prev.end) || 0);
+        const reachedSoftCap = bucket.length >= 6 && (gap >= 0.2 || /[,.;!?]$/.test(String(prev.word || '')));
+        if (gap >= 0.45 || bucket.length >= 8 || reachedSoftCap) {
+          flushBucket();
+        }
+      }
+
+      bucket.push(curr);
+
+      if (/[.!?]$/.test(wText) && bucket.length >= 2) {
+        flushBucket();
+      }
+    }
+    flushBucket();
+  } else if (Array.isArray(segments) && segments.length > 0) {
+    for (const seg of segments) {
+      const txt = String(seg?.text || '').trim();
+      if (isWhisperHallucination(txt)) continue;
+      const start = Math.max(0, Math.min(safeMaxDur - 0.3, Number(seg.start) || 0));
+      const end = Math.max(start + 0.45, Math.min(safeMaxDur, Number(seg.end) || (start + 2.5)));
+      grouped.push({
+        start: Number(start.toFixed(3)),
+        end: Number(end.toFixed(3)),
+        text: txt,
+        confidence: 0.88
+      });
+    }
+  }
+
+  // Enforce monotonic ordering cleanly
+  for (let i = 1; i < grouped.length; i += 1) {
+    if (grouped[i].start < grouped[i - 1].end) {
+      grouped[i - 1].end = Number(Math.max(grouped[i - 1].start + 0.35, grouped[i].start - 0.03).toFixed(3));
+    }
+  }
+
+  return grouped;
+}
+
+function safeParseJsonObject(rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const braceMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (braceMatch) {
+      try {
+        return JSON.parse(braceMatch[0]);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function runGroqWhisperEngine({ audioBase64, mimeType, durationSec, languageHint, groqKey }) {
+  const audioBytes = Buffer.from(audioBase64, 'base64');
+  const ext = mimeType.includes('mp3') || mimeType.includes('mpeg') ? 'mp3' : 'wav';
+  const models = ['whisper-large-v3-turbo', 'whisper-large-v3'];
+  const errors = [];
+
+  for (const modelName of models) {
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([audioBytes], { type: mimeType }), `segment.${ext}`);
+      form.append('model', modelName);
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'segment');
+      form.append('timestamp_granularities[]', 'word');
+      form.append('temperature', '0');
+      if (languageHint && languageHint !== 'auto') {
+        form.append('language', languageHint);
+      }
+
+      const upstream = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqKey}`
+        },
+        body: form
+      });
+
+      const payload = await upstream.json().catch(() => null);
+      if (!upstream.ok) {
+        const errMsg = payload?.error?.message || `HTTP ${upstream.status}`;
+        errors.push(`Groq (${modelName}): ${redactSecrets(errMsg, [groqKey])}`);
+        continue;
+      }
+
+      const lines = groupWhisperWordsToLines(payload?.words || [], payload?.segments || [], durationSec);
+      const detectedLang = String(payload?.language || languageHint || 'auto').slice(0, 16);
+      const suggestedTitle = lines[0]?.text
+        ? lines[0].text.split(/\s+/).slice(0, 4).join(' ')
+        : 'Untitled Track';
+
+      return {
+        ok: true,
+        provider: 'groq-whisper',
+        model: modelName,
+        hasVocals: lines.length > 0,
+        detectedLanguage: detectedLang,
+        suggestedTitle,
+        lines,
+        errors
+      };
+    } catch (err) {
+      errors.push(`Groq (${modelName}): ${redactSecrets(err.message, [groqKey])}`);
+    }
+  }
+
+  return { ok: false, errors };
+}
+
+async function runGeminiAudioEngine({ audioBase64, mimeType, durationSec, languageHint, geminiKey }) {
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const errors = [];
+
+  const langGuide = languageHint && languageHint !== 'auto'
+    ? `Utamakan transkripsi bahasa vokal "${languageHint}".`
+    : 'Deteksi otomatis bahasa apa pun yang dinyanyikan (Indonesia, Inggris, Jepang, Korea, Arab, Spanyol, Mandarin, campuran).';
+
+  const systemPrompt = [
+    'Dengarkan suara vokal nyanyian secara teliti dalam klip audio ini.',
+    langGuide,
+    `Durasi total klip adalah ${durationSec.toFixed(2)} detik (dimulai dari 0.00 detik lokal).`,
+    'Kembalikan HANYA JSON valid dengan format:',
+    '{"hasVocals":true,"detectedLanguage":"en","suggestedTitle":"judul singkat","lines":[{"start":0.45,"end":3.60,"text":"baris lirik persis sesuai nyanyian","confidence":0.94}]}',
+    'Aturan ketat:',
+    '1. Pecah menjadi baris pendek 3-9 kata dengan timestamp "start" dan "end" presisi saat penyanyi mulai dan berhenti mengucapkan baris tersebut.',
+    '2. JANGAN mengarang lirik di bagian musik instrumental tanpa suara manusia.',
+    '3. Jika seluruh klip instrumental/bisu tanpa nyanyian manusia, kembalikan {"hasVocals":false,"detectedLanguage":"instrumental","suggestedTitle":"","lines":[]}.'
+  ].join('\n');
+
+  for (const modelName of models) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+      const upstream = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiKey
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: systemPrompt },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: audioBase64
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json'
+          }
+        })
+      });
+
+      const payload = await upstream.json().catch(() => null);
+      if (!upstream.ok) {
+        const errMsg = payload?.error?.message || `HTTP ${upstream.status}`;
+        errors.push(`Gemini (${modelName}): ${redactSecrets(errMsg, [geminiKey])}`);
+        continue;
+      }
+
+      const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const parsed = safeParseJsonObject(rawText);
+      if (!parsed || !Array.isArray(parsed.lines)) {
+        errors.push(`Gemini (${modelName}): Format JSON respons tidak valid.`);
+        continue;
+      }
+
+      const lines = parsed.lines
+        .filter((item) => item && typeof item.text === 'string' && !isWhisperHallucination(item.text))
+        .map((item) => {
+          const s = Math.max(0, Math.min(durationSec - 0.3, Number(item.start) || 0));
+          const e = Math.max(s + 0.5, Math.min(durationSec, Number(item.end) || (s + 2.8)));
+          return {
+            start: Number(s.toFixed(3)),
+            end: Number(e.toFixed(3)),
+            text: item.text.trim(),
+            confidence: Number(item.confidence ?? 0.9)
+          };
+        })
+        .sort((a, b) => a.start - b.start);
+
+      return {
+        ok: true,
+        provider: 'gemini-audio',
+        model: modelName,
+        hasVocals: parsed.hasVocals !== false && lines.length > 0,
+        detectedLanguage: String(parsed.detectedLanguage || languageHint || 'auto'),
+        suggestedTitle: String(parsed.suggestedTitle || lines[0]?.text?.split(/\s+/).slice(0, 4).join(' ') || ''),
+        lines,
+        errors
+      };
+    } catch (err) {
+      errors.push(`Gemini (${modelName}): ${redactSecrets(err.message, [geminiKey])}`);
+    }
+  }
+
+  return { ok: false, errors };
+}
+
+async function handleTranscribeLyricAudioAction(rawBody, res) {
+  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
+  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
+    ? rawBody.mimeType.trim()
+    : 'audio/wav';
+  const durationSec = Math.max(1, Math.min(90, Number(rawBody.durationSec) || 28));
+  const offsetSec = Math.max(0, Number(rawBody.offsetSec) || 0);
+  const languageHint = typeof rawBody.languageHint === 'string' ? rawBody.languageHint.trim() : 'auto';
+
+  if (!audioBase64 || audioBase64.length < 120) {
+    return res.status(400).json({
+      ok: false,
+      success: false,
+      code: 'MISSING_AUDIO_DATA',
+      message: 'Payload audioBase64 kosong atau tidak valid.'
+    });
+  }
+
+  if (audioBase64.length > 3_800_000) {
+    return res.status(413).json({
+      ok: false,
+      success: false,
+      code: 'AUDIO_PAYLOAD_TOO_LARGE',
+      message: 'Potongan audio terlalu besar (maksimal < 3.8 MB base64 per chunk).'
+    });
+  }
+
+  const groqKey = resolveGroqKey();
+  const geminiKey = resolveCleanGeminiKey();
+  const providerErrors = [];
+
+  if (!groqKey && !geminiKey) {
+    return res.status(503).json({
+      ok: false,
+      success: false,
+      code: 'AI_KEY_MISSING',
+      message: 'Server belum memiliki API Key transkripsi suara (GROQ_API_KEY atau GEMINI_API_KEY / AI_GEMINIKURO_KEY di Vercel Environment Variables).',
+      providerErrors: ['GROQ_API_KEY tidak terpasang', 'GEMINI_API_KEY / AI_GEMINIKURO_KEY tidak terpasang']
+    });
+  }
+
+  // Engine A: Priority Groq Whisper Large v3
+  if (groqKey) {
+    const groqRes = await runGroqWhisperEngine({ audioBase64, mimeType, durationSec, languageHint, groqKey });
+    providerErrors.push(...(groqRes.errors || []));
+    if (groqRes.ok) {
+      return res.status(200).json({
+        ok: true,
+        success: true,
+        provider: groqRes.provider,
+        offsetSec,
+        durationSec,
+        hasVocals: groqRes.hasVocals,
+        detectedLanguage: groqRes.detectedLanguage,
+        suggestedTitle: groqRes.suggestedTitle,
+        lines: groqRes.lines
+      });
+    }
+  } else {
+    providerErrors.push('GROQ_API_KEY tidak terpasang (langsung coba Engine B)');
+  }
+
+  // Engine B: Fallback Gemini Multimodal Audio
+  if (geminiKey) {
+    const gemRes = await runGeminiAudioEngine({ audioBase64, mimeType, durationSec, languageHint, geminiKey });
+    providerErrors.push(...(gemRes.errors || []));
+    if (gemRes.ok) {
+      return res.status(200).json({
+        ok: true,
+        success: true,
+        provider: gemRes.provider,
+        offsetSec,
+        durationSec,
+        hasVocals: gemRes.hasVocals,
+        detectedLanguage: gemRes.detectedLanguage,
+        suggestedTitle: gemRes.suggestedTitle,
+        lines: gemRes.lines
+      });
+    }
+  }
+
+  return res.status(502).json({
+    ok: false,
+    success: false,
+    code: 'TRANSCRIPTION_UPSTREAM_FAILED',
+    message: 'Semua mesin transkripsi suara gagal memproses audio ini.',
+    providerErrors
+  });
+}
+
+async function handleVerifyAudioLyricsAction(rawBody, res) {
+  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
+  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
+    ? rawBody.mimeType.trim()
+    : 'audio/wav';
+  const expectedLyrics = typeof rawBody.lyricsText === 'string' ? rawBody.lyricsText.trim().slice(0, 1200) : '';
+
+  const geminiKey = resolveCleanGeminiKey();
+  if (!geminiKey || !audioBase64) {
+    return res.status(200).json({
+      ok: false,
+      success: false,
+      skipped: true,
+      code: !geminiKey ? 'AI_KEY_MISSING' : 'MISSING_AUDIO_DATA'
+    });
+  }
+
+  try {
+    const gem = await runGeminiAudioEngine({
+      audioBase64,
+      mimeType,
+      durationSec: 20,
+      languageHint: 'auto',
+      geminiKey
+    });
+
+    if (!gem.ok) {
+      return res.status(200).json({ ok: false, success: false, skipped: true, code: 'UPSTREAM_FAIL' });
+    }
+
+    const heardText = gem.lines.map((l) => l.text).join(' ').trim();
+    const expectedTokens = expectedLyrics.toLowerCase().split(/\W+/).filter((w) => w.length >= 3);
+    const heardTokens = heardText.toLowerCase().split(/\W+/).filter((w) => w.length >= 3);
+    const hits = expectedTokens.filter((w) => heardTokens.includes(w));
+    const ratio = expectedTokens.length > 0 ? hits.length / expectedTokens.length : 1;
+
+    return res.status(200).json({
+      ok: true,
+      success: true,
+      hasVocals: gem.hasVocals,
+      transcriptSnippet: heardText.slice(0, 180),
+      matchConfidence: Number(ratio.toFixed(2)),
+      isMatch: !gem.hasVocals || ratio >= 0.25
+    });
+  } catch {
+    return res.status(200).json({ ok: false, success: false, skipped: true, code: 'FETCH_ERROR' });
+  }
+}
+
 function cleanSpeechText(text) {
   if (!text) return '';
   return text
@@ -160,239 +594,6 @@ function buildDynamicOverviewReply() {
     lines.join('\n') +
     `\n\nKlik tombol "Jelaskan Semua Fitur (${TOUR_ORDER.length})" untuk memulai tur otomatis 1/${TOUR_ORDER.length} sampai ${TOUR_ORDER.length}/${TOUR_ORDER.length}. Fitur mana yang ingin Anda coba?`
   );
-}
-
-function resolveCleanGeminiKey() {
-  const candidates = [
-    process.env.GEMINI_API_KEY,
-    process.env.GOOGLE_API_KEY,
-    process.env.AI_GEMINIKURO_KEY
-  ];
-  for (const val of candidates) {
-    if (!val) continue;
-    const clean = String(val).replace(/[\s\r\n\u200B-\u200D\uFEFF"'`]/g, '').trim();
-    if (clean.length > 10) return clean;
-  }
-  return '';
-}
-
-function safeParseGeminiJson(rawText) {
-  const cleaned = String(rawText || '')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-  if (!cleaned) return null;
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const braceMatch = cleaned.match(/\{[\s\S]*\}/);
-    if (braceMatch) {
-      try {
-        return JSON.parse(braceMatch[0]);
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-}
-
-async function handleTranscribeLyricAudioAction(rawBody, res) {
-  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
-  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
-    ? rawBody.mimeType.trim()
-    : 'audio/wav';
-  const durationSec = Math.max(1, Math.min(90, Number(rawBody.durationSec) || 30));
-  const offsetSec = Math.max(0, Number(rawBody.offsetSec) || 0);
-  const languageHint = typeof rawBody.languageHint === 'string' ? rawBody.languageHint.trim() : 'auto';
-
-  if (!audioBase64 || audioBase64.length < 120) {
-    return res.status(400).json({
-      success: false,
-      reasonCode: 'MISSING_AUDIO_DATA',
-      message: 'Payload audioBase64 kosong atau terlalu pendek.'
-    });
-  }
-
-  if (audioBase64.length > 6_000_000) {
-    return res.status(413).json({
-      success: false,
-      reasonCode: 'AUDIO_PAYLOAD_TOO_LARGE',
-      message: 'Potongan audio terlalu besar (maksimal ~4.2 MB / 45 detik mono WAV).'
-    });
-  }
-
-  const apiKey = resolveCleanGeminiKey();
-  if (!apiKey) {
-    return res.status(200).json({
-      success: false,
-      fallbackRequired: true,
-      reasonCode: 'AI_KEY_MISSING',
-      message: 'Environment API key Gemini (AI_GEMINIKURO_KEY / GEMINI_API_KEY) belum diatur di server.'
-    });
-  }
-
-  const langInstruction = languageHint && languageHint !== 'auto'
-    ? `Bahasa vokal kemungkinan besar "${languageHint}".`
-    : 'Deteksi bahasa vokal secara otomatis (bisa Bahasa Indonesia, Inggris, Jepang, atau campuran).';
-
-  const prompt = [
-    'Transkripsikan lirik lagu yang dinyanyikan dalam klip audio ini dengan sangat akurat.',
-    langInstruction,
-    `Klip berdurasi ${durationSec.toFixed(1)} detik dimulai dari offset 0 detik lokal.`,
-    'Kembalikan HANYA JSON valid dengan struktur persis berikut:',
-    '{"detectedLanguage":"id|en|ja|mixed","hasVocals":true,"confidence":0.92,"lines":[{"start":0.4,"end":3.2,"text":"baris lirik yang terdengar"}]}',
-    'Aturan penting:',
-    '1. Gunakan waktu "start" dan "end" relatif terhadap awal klip ini (0.0 sampai ' + durationSec.toFixed(1) + ').',
-    '2. Pecah baris mengikuti frasa napas/bait alami penyanyi (2 sampai 9 kata per baris).',
-    '3. Jika bagian tertentu murni instrumental tanpa vokal, jangan karang lirik palsu; cukup lewati jeda itu.',
-    '4. Jika seluruh audio murni instrumental/bisu tanpa suara bernyanyi, set "hasVocals": false dan "lines": [].'
-  ].join('\n');
-
-  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
-  const upstreamRes = await fetch(geminiUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: prompt },
-            {
-              inline_data: {
-                mime_type: mimeType,
-                data: audioBase64
-              }
-            }
-          ]
-        }
-      ],
-      generationConfig: {
-        temperature: 0.15,
-        responseMimeType: 'application/json'
-      }
-    })
-  });
-
-  const payload = await upstreamRes.json().catch(() => null);
-  if (!upstreamRes.ok) {
-    const upMsg = payload?.error?.message || `HTTP ${upstreamRes.status}`;
-    return res.status(200).json({
-      success: false,
-      fallbackRequired: true,
-      reasonCode: 'GEMINI_UPSTREAM_ERROR',
-      message: `Layanan AI transkrip merespons kendala (${upMsg}).`
-    });
-  }
-
-  const candidateText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  const parsed = safeParseGeminiJson(candidateText);
-  if (!parsed || !Array.isArray(parsed.lines)) {
-    return res.status(200).json({
-      success: false,
-      fallbackRequired: true,
-      reasonCode: 'INVALID_AI_FORMAT',
-      message: 'Format respons AI transkrip tidak valid. Memakai penyelarasan vokal lokal.'
-    });
-  }
-
-  const normalizedLines = parsed.lines
-    .filter((item) => item && typeof item.text === 'string' && item.text.trim())
-    .map((item) => {
-      const s = Math.max(0, Math.min(durationSec - 0.3, Number(item.start) || 0));
-      const e = Math.max(s + 0.5, Math.min(durationSec, Number(item.end) || (s + 2.8)));
-      return {
-        start: Number(s.toFixed(2)),
-        end: Number(e.toFixed(2)),
-        text: item.text.trim()
-      };
-    });
-
-  return res.status(200).json({
-    success: true,
-    mode: 'gemini-multimodal',
-    offsetSec,
-    durationSec,
-    hasVocals: parsed.hasVocals !== false && normalizedLines.length > 0,
-    detectedLanguage: String(parsed.detectedLanguage || languageHint || 'auto'),
-    confidence: Number(parsed.confidence ?? 0.9),
-    lines: normalizedLines
-  });
-}
-
-async function handleVerifyAudioLyricsAction(rawBody, res) {
-  const audioBase64 = typeof rawBody.audioBase64 === 'string' ? rawBody.audioBase64.trim() : '';
-  const mimeType = typeof rawBody.mimeType === 'string' && rawBody.mimeType.startsWith('audio/')
-    ? rawBody.mimeType.trim()
-    : 'audio/wav';
-  const expectedLyrics = typeof rawBody.lyricsText === 'string' ? rawBody.lyricsText.trim().slice(0, 1200) : '';
-
-  const apiKey = resolveCleanGeminiKey();
-  if (!apiKey || !audioBase64) {
-    return res.status(200).json({
-      success: false,
-      skipped: true,
-      reasonCode: !apiKey ? 'AI_KEY_MISSING' : 'MISSING_AUDIO_DATA'
-    });
-  }
-
-  const prompt = [
-    'Dengarkan klip audio lagu ini lalu cocokkan apakah vokal yang terdengar sesuai dengan potongan lirik berikut:',
-    expectedLyrics,
-    'Kembalikan HANYA JSON valid: {"transcriptSnippet":"kata-kata terdengar","hasVocals":true,"matchConfidence":0.85,"isMatch":true,"summary":"alasan singkat"}'
-  ].join('\n');
-
-  try {
-    const upstreamRes = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: prompt },
-                { inline_data: { mime_type: mimeType, data: audioBase64 } }
-              ]
-            }
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json'
-          }
-        })
-      }
-    );
-
-    const payload = await upstreamRes.json().catch(() => null);
-    if (!upstreamRes.ok) {
-      return res.status(200).json({ success: false, skipped: true, reasonCode: `HTTP_${upstreamRes.status}` });
-    }
-    const parsed = safeParseGeminiJson(payload?.candidates?.[0]?.content?.parts?.[0]?.text || '');
-    if (!parsed) {
-      return res.status(200).json({ success: false, skipped: true, reasonCode: 'PARSE_FAIL' });
-    }
-
-    return res.status(200).json({
-      success: true,
-      hasVocals: parsed.hasVocals !== false,
-      transcriptSnippet: String(parsed.transcriptSnippet || '').trim(),
-      matchConfidence: Number(parsed.matchConfidence ?? 0.5),
-      isMatch: Boolean(parsed.isMatch),
-      summary: String(parsed.summary || '').trim()
-    });
-  } catch {
-    return res.status(200).json({ success: false, skipped: true, reasonCode: 'FETCH_ERROR' });
-  }
 }
 
 export default async function handler(req, res) {

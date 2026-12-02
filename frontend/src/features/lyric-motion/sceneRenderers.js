@@ -52,6 +52,99 @@ function hexToRgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1)})`;
 }
 
+/**
+ * Computes safe portrait/landscape horizontal bounds so zero code glyphs ever clip outside left/right margins.
+ */
+export function computeSafeCodeBounds(width, height, camZoom = 1, showLineNumbers = true) {
+  const u = Math.min(width, height) / 1080;
+  const safePaddingX = Math.round(width * 0.065);
+  const gutterPx = showLineNumbers ? Math.round(52 * u) : 0;
+  const codeLeftScreenX = safePaddingX + gutterPx;
+  const rightMarginX = width - safePaddingX;
+  const availableScreenW = Math.max(180 * u, rightMarginX - codeLeftScreenX);
+  const maxWorldLineW = availableScreenW / Math.max(0.75, camZoom);
+
+  return {
+    u,
+    safePaddingX,
+    gutterPx,
+    codeLeftScreenX,
+    rightMarginX,
+    availableScreenW,
+    maxWorldLineW
+  };
+}
+
+/**
+ * Pure token-level wrapper keeping every line within `maxWorldLineW` using measured width
+ * or deterministic character width fallback (testable directly in Node).
+ */
+export function wrapTokensToVisualRows(tokens, maxLineWidth, measureWidthFn) {
+  const safeMaxW = Math.max(80, Number(maxLineWidth) || 500);
+  const measure = typeof measureWidthFn === 'function'
+    ? measureWidthFn
+    : (txt) => String(txt || '').length * 16;
+
+  // Split tokens into atomic words/punctuation chunks while keeping token types intact
+  const pieces = [];
+  for (const tok of (Array.isArray(tokens) ? tokens : [])) {
+    const raw = String(tok?.text ?? '');
+    const parts = raw.split(/(\s+)/);
+    for (const part of parts) {
+      if (part) {
+        pieces.push({ text: part, type: tok?.type || 'ident' });
+      }
+    }
+  }
+
+  const rows = [[]];
+  let currentRowW = 0;
+
+  for (let i = 0; i < pieces.length; i += 1) {
+    const piece = pieces[i];
+    const pw = measure(piece.text);
+    const currentRow = rows[rows.length - 1];
+
+    if (currentRow.length > 0 && currentRowW + pw > safeMaxW && piece.text.trim()) {
+      // Start cleanly indented continuation row
+      const indent = { text: '  ', type: 'punct' };
+      const indentW = measure(indent.text);
+      rows.push([indent, piece]);
+      currentRowW = indentW + pw;
+    } else if (pw > safeMaxW && piece.text.length > 12) {
+      // Split single ultra-long token cleanly across characters if wider than safe line width
+      let remaining = piece.text;
+      while (remaining.length > 0) {
+        let take = remaining.length;
+        while (take > 4 && measure(remaining.slice(0, take)) > safeMaxW - 24) {
+          take -= 2;
+        }
+        const slice = remaining.slice(0, take);
+        remaining = remaining.slice(take);
+        const activeR = rows[rows.length - 1];
+        const sw = measure(slice);
+        if (activeR.length > 0 && currentRowW + sw > safeMaxW) {
+          const ind = { text: '  ', type: 'punct' };
+          rows.push([ind, { text: slice, type: piece.type }]);
+          currentRowW = measure('  ') + sw;
+        } else {
+          activeR.push({ text: slice, type: piece.type });
+          currentRowW += sw;
+        }
+      }
+    } else {
+      currentRow.push(piece);
+      currentRowW += pw;
+    }
+  }
+
+  return rows.map((rowTokens) => ({
+    tokens: rowTokens,
+    text: rowTokens.map((t) => t.text).join(''),
+    charCount: Array.from(rowTokens.map((t) => t.text).join('')).length
+  }));
+}
+
 function resolveEffectivePalette(presetKey, programTheme, studioOptions = {}) {
   const baseKey = SKILL_PALETTES[presetKey]
     ? presetKey
@@ -60,7 +153,6 @@ function resolveEffectivePalette(presetKey, programTheme, studioOptions = {}) {
 
   let merged = { ...base, tokens: { ...base.tokens } };
 
-  // Apply Video Reference Extracted Palette DNA when active
   const dnaPalette = studioOptions.videoDnaPalette;
   if (dnaPalette && dnaPalette.bgColor) {
     merged = {
@@ -80,7 +172,6 @@ function resolveEffectivePalette(presetKey, programTheme, studioOptions = {}) {
     };
   }
 
-  // Apply Text Direction / User Accent override
   const accentOverride = String(studioOptions.accentColorOverride || '').trim();
   if (/^#[0-9a-fA-F]{3,8}$/.test(accentOverride)) {
     merged.cursorColor = accentOverride;
@@ -102,31 +193,30 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawSyntaxTokensWithPopIn(ctx, line, visibleChars, lastCharAgeSec, startX, baselineY, palette, unitScale, lineOpacity) {
-  const tokens = line.tokens || [];
+function drawSyntaxRowTokens(ctx, rowTokens, visibleCharsInRow, lineAccentColor, lastCharAgeSec, startX, baselineY, palette, unitScale, rowOpacity) {
   const tokenColors = palette.tokens || {};
   let charIdx = 0;
   let drawX = startX;
   const popWindowSec = SKILL_CAMERA_CONFIG.charPopMs / 1000;
 
-  for (let tIdx = 0; tIdx < tokens.length; tIdx += 1) {
-    if (charIdx >= visibleChars) break;
-    const tok = tokens[tIdx];
+  for (let tIdx = 0; tIdx < rowTokens.length; tIdx += 1) {
+    if (charIdx >= visibleCharsInRow) break;
+    const tok = rowTokens[tIdx];
     const chars = Array.from(String(tok.text ?? ''));
-    const tokColor = line.lineAccentColor && tok.type === 'keyword'
-      ? line.lineAccentColor
+    const tokColor = lineAccentColor && tok.type === 'keyword'
+      ? lineAccentColor
       : (tokenColors[tok.type] || palette.gutterActive);
 
-    const remaining = visibleChars - charIdx;
+    const remaining = visibleCharsInRow - charIdx;
     const takeCount = Math.min(chars.length, remaining);
     const sliceChars = chars.slice(0, takeCount);
 
-    const isEndToken = charIdx + takeCount === visibleChars && takeCount > 0;
+    const isEndToken = charIdx + takeCount === visibleCharsInRow && takeCount > 0;
     const stableCount = isEndToken && lastCharAgeSec < popWindowSec ? takeCount - 1 : takeCount;
 
     if (stableCount > 0) {
       const stableText = sliceChars.slice(0, stableCount).join('');
-      ctx.globalAlpha = lineOpacity;
+      ctx.globalAlpha = rowOpacity;
       ctx.fillStyle = tokColor;
       ctx.fillText(stableText, drawX, baselineY);
       drawX += ctx.measureText(stableText).width;
@@ -136,8 +226,8 @@ function drawSyntaxTokensWithPopIn(ctx, line, visibleChars, lastCharAgeSec, star
       const popChar = sliceChars[sliceChars.length - 1];
       const popT = clamp(lastCharAgeSec / popWindowSec, 0, 1);
       const ease = easeOutExpo(popT);
-      const liftY = (1 - ease) * 2.4 * unitScale;
-      ctx.globalAlpha = lineOpacity * lerp(0.25, 1, ease);
+      const liftY = (1 - ease) * 2.2 * unitScale;
+      ctx.globalAlpha = rowOpacity * lerp(0.25, 1, ease);
       ctx.fillStyle = tokColor;
       ctx.fillText(popChar, drawX, baselineY + liftY);
       drawX += ctx.measureText(popChar).width;
@@ -161,21 +251,21 @@ function drawStyledCursor(ctx, x, centerY, fontSize, cursorHex, unitScale, timeS
 
   if (pulseAlpha <= 0.04) return;
 
-  let cursorW = 15 * unitScale;
+  let cursorW = 13 * unitScale;
   let cursorH = fontSize * 1.06;
   let cy = centerY - cursorH * 0.5;
 
   if (cursorStyle === 'thin-bar') {
     cursorW = 3.5 * unitScale;
   } else if (cursorStyle === 'underline') {
-    cursorW = 17 * unitScale;
+    cursorW = 15 * unitScale;
     cursorH = 3.5 * unitScale;
     cy = centerY + fontSize * 0.44;
   }
 
   ctx.save();
   if (glowStrength > 0.02) {
-    const bloomR = (12 + glowStrength * 14) * unitScale;
+    const bloomR = (10 + glowStrength * 12) * unitScale;
     const glow = ctx.createRadialGradient(x + cursorW * 0.5, centerY, 1 * unitScale, x + cursorW * 0.5, centerY, bloomR);
     glow.addColorStop(0, hexToRgba(cursorHex, 0.42 * glowStrength * pulseAlpha));
     glow.addColorStop(1, hexToRgba(cursorHex, 0));
@@ -230,7 +320,7 @@ function drawIntegratedTerminalOutro(ctx, frameX, termY, frameW, termH, outro, o
   drawRoundedRect(ctx, frameX, renderY, frameW, hdrH, 12 * unitScale);
   ctx.fill();
 
-  const fontSz = Math.round(18 * unitScale);
+  const fontSz = Math.round(17 * unitScale);
   ctx.font = `700 ${Math.round(14 * unitScale)}px ${MONO_FONT_STACK}`;
   ctx.textBaseline = 'middle';
   ctx.fillStyle = palette.gutterActive;
@@ -254,7 +344,7 @@ function drawIntegratedTerminalOutro(ctx, frameX, termY, frameW, termH, outro, o
   if (cmdPct > 0) {
     const shownCmd = cmd.slice(0, Math.max(1, Math.floor(cmd.length * cmdPct)));
     ctx.fillStyle = palette.terminalText;
-    ctx.fillText(shownCmd, bodyX, lineY);
+    ctx.fillText(shownCmd, bodyX, lineY, frameW - 40 * unitScale);
     if (cmdPct < 1) {
       const cw = ctx.measureText(shownCmd).width;
       ctx.fillStyle = palette.cursorColor;
@@ -281,7 +371,7 @@ function drawIntegratedTerminalOutro(ctx, frameX, termY, frameW, termH, outro, o
     const shownFinal = finalLine.slice(0, Math.max(1, Math.floor(finalLine.length * commentPct)));
     ctx.font = `600 ${fontSz}px ${MONO_FONT_STACK}`;
     ctx.fillStyle = palette.tokens?.comment || palette.gutterText;
-    ctx.fillText(shownFinal, bodyX, lineY);
+    ctx.fillText(shownFinal, bodyX, lineY, frameW - 40 * unitScale);
 
     if (commentPct >= 1 && Math.sin(timeSec * 5.5) > -0.15) {
       const fw = ctx.measureText(shownFinal).width;
@@ -290,6 +380,23 @@ function drawIntegratedTerminalOutro(ctx, frameX, termY, frameW, termH, outro, o
     }
   }
 
+  ctx.restore();
+}
+
+function drawHonestEmptyOverlay(ctx, width, height, u, palette, title, subtitle) {
+  ctx.save();
+  ctx.font = `700 ${Math.round(24 * u)}px ${MONO_FONT_STACK}`;
+  ctx.fillStyle = palette.gutterActive;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const maxW = width * 0.84;
+  ctx.fillText(String(title || '// Menunggu audio / lirik...'), width * 0.5, height * 0.47, maxW);
+
+  if (subtitle) {
+    ctx.font = `500 ${Math.round(16 * u)}px ${MONO_FONT_STACK}`;
+    ctx.fillStyle = palette.gutterText;
+    ctx.fillText(String(subtitle), width * 0.5, height * 0.53, maxW);
+  }
   ctx.restore();
 }
 
@@ -322,7 +429,8 @@ function drawSandboxErrorBanner(ctx, width, height, u, message) {
 }
 
 /**
- * Renders one deterministic frame of the Code-as-Lyrics Film obeying SKILL.md + Text Direction + Video DNA + Pro Controls.
+ * Renders one deterministic frame of the Code-as-Lyrics Film obeying SKILL.md,
+ * Text Direction, Video DNA, Safe Portrait Bounds & Smart Token Wrapping.
  */
 export function renderSceneFrame({
   ctx,
@@ -394,17 +502,19 @@ export function renderSceneFrame({
   ctx.fillRect(0, 0, width, height);
 
   if (lines.length === 0) {
-    ctx.save();
-    ctx.font = `600 ${Math.round(28 * u)}px ${MONO_FONT_STACK}`;
-    ctx.fillStyle = palette.gutterActive;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('// Tambahkan lirik lagu untuk memulai film kode', width * 0.5, height * 0.5);
-    ctx.restore();
+    drawHonestEmptyOverlay(
+      ctx,
+      width,
+      height,
+      u,
+      palette,
+      studioOptions.emptyTitle || '// Unggah sound untuk mendeteksi lirik otomatis...',
+      studioOptions.emptySubtitle || 'Lirik asli hasil deteksi akan muncul langsung di sini'
+    );
     return;
   }
 
-  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.45);
+  const fontScale = clamp(Number(studioOptions.fontScale) || 1.0, 0.78, 1.35);
   const speedScale = clamp(Number(studioOptions.typingSpeedMultiplier) || 1.0, 0.45, 2.2);
   const layoutVariant = studioOptions.layoutVariant || 'full-ide';
   const showLineNumbers = studioOptions.showLineNumbers !== false;
@@ -428,66 +538,97 @@ export function renderSceneFrame({
     ? clamp(1 - (cam.outroProgress - 0.92) / 0.08, 0, 1)
     : 1;
 
-  const frameMarginX = 56 * u;
-  const frameMarginY = 66 * u;
-  const ideFrameW = width - frameMarginX * 2;
+  // Compute safe screen bounds so left edge NEVER shifts past `safePaddingX` and lines wrap cleanly inside `rightMarginX`
+  const bounds = computeSafeCodeBounds(width, height, cam.camZoom, showLineNumbers);
   const hasTerminal = showTerminal && cam.outroProgress > 0.02 && program?.terminalOutro?.style !== 'silent-fade';
   const terminalH = 188 * u;
+  const frameMarginX = bounds.safePaddingX;
+  const frameMarginY = 60 * u;
+  const ideFrameW = width - frameMarginX * 2;
   const idePanelH = height - frameMarginY * 2 - (hasTerminal ? terminalH * easeOutExpo(clamp(cam.outroProgress / 0.28, 0, 1)) + 16 * u : 0);
 
   const allowIdeBox = layoutVariant !== 'clean-frameless';
   const ideChromeAlpha = allowIdeBox
-    ? (layoutVariant === 'floating-glass' ? 0.92 : clamp((1.25 - cam.camZoom) / 0.35, 0, 1))
+    ? (layoutVariant === 'floating-glass' ? 0.92 : clamp((1.12 - cam.camZoom) / 0.26, 0, 1))
     : 0;
+
+  // Pre-wrap lines cleanly inside maxWorldLineW using measured monospace font
+  const fontSize = Math.round(CANONICAL_CODE_METRICS.fontSize * fontScale * u);
+  const lineH = CANONICAL_CODE_METRICS.lineHeight * fontScale * u;
+  ctx.font = `600 ${fontSize}px ${MONO_FONT_STACK}`;
+
+  const wrapBudget = bounds.maxWorldLineW - (ideChromeAlpha > 0.2 && showMinimap ? 92 * u : 16 * u);
+  const visualRows = [];
+  let activeVisualMidY = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const subRows = wrapTokensToVisualRows(
+      line.tokens,
+      wrapBudget,
+      (txt) => ctx.measureText(txt).width
+    );
+    const startRowIdx = visualRows.length;
+    for (let sIdx = 0; sIdx < subRows.length; sIdx += 1) {
+      visualRows.push({
+        line,
+        lineIdx: i,
+        subIdx: sIdx,
+        subCount: subRows.length,
+        subRow: subRows[sIdx]
+      });
+    }
+    if (i === activeLineIdx) {
+      activeVisualMidY = (startRowIdx + (subRows.length - 1) * 0.5) * lineH;
+    }
+  }
+
+  // Track vertical position based on visual rows so wrapped multi-line blocks center smoothly
+  const verticalCamOffset = visualRows.length > 0 ? lerp(activeVisualMidY, cam.camY * u, 0.25) : 0;
 
   ctx.save();
   ctx.globalAlpha = masterFadeOut;
 
-  // Virtual Camera World Transform
+  // Left-safe camera world transform anchored strictly inside [safePaddingX, width - safePaddingX]
   ctx.save();
-  const focusScreenX = width * 0.5;
   const focusScreenY = height * (hasTerminal ? 0.39 : 0.48);
-  ctx.translate(focusScreenX, focusScreenY);
+  ctx.translate(bounds.codeLeftScreenX, focusScreenY);
   ctx.scale(cam.camZoom, cam.camZoom);
 
-  const fontSize = Math.round(CANONICAL_CODE_METRICS.fontSize * fontScale * u);
-  const lineH = CANONICAL_CODE_METRICS.lineHeight * fontScale * u;
-  const docLeftOffset = -CANONICAL_CODE_METRICS.typingFocusAnchorX * u + (CANONICAL_CODE_METRICS.originX - cam.camX) * u;
-
-  // Wide IDE shell + optional clean right clipping during zoom-out so lines never bleed out border
-  const docBoxX = docLeftOffset - 88 * u;
-  const docBoxY = -cam.camY * u - 110 * u;
-  const docBoxW = Math.max(1060 * u, width * 0.96);
-  const docBoxH = Math.max(460 * u, lines.length * lineH + 170 * u);
-
+  // Background IDE Shell anchored inside frame margins during Outro pull-back
   if (ideChromeAlpha > 0.02) {
+    const boxLeftLocal = -bounds.gutterPx + 4 * u;
+    const boxWLocal = bounds.availableScreenW / cam.camZoom + bounds.gutterPx - 8 * u;
+    const boxTopLocal = -verticalCamOffset - 96 * u;
+    const boxHLocal = Math.max(400 * u, visualRows.length * lineH + 150 * u);
+
     ctx.save();
     ctx.globalAlpha = ideChromeAlpha * masterFadeOut;
     ctx.fillStyle = layoutVariant === 'floating-glass'
       ? hexToRgba(palette.idePanelBg, 0.72)
       : palette.idePanelBg;
-    drawRoundedRect(ctx, docBoxX, docBoxY, docBoxW, docBoxH, 14 * u);
+    drawRoundedRect(ctx, boxLeftLocal, boxTopLocal, boxWLocal, boxHLocal, 14 * u);
     ctx.fill();
     ctx.strokeStyle = layoutVariant === 'floating-glass' ? hexToRgba('#ffffff', 0.14) : palette.ideBorder;
     ctx.lineWidth = 2 * u;
     ctx.stroke();
 
-    const tabH = 42 * u;
+    const tabH = 40 * u;
     ctx.fillStyle = palette.titleBarBg;
-    drawRoundedRect(ctx, docBoxX, docBoxY, docBoxW, tabH, 14 * u);
+    drawRoundedRect(ctx, boxLeftLocal, boxTopLocal, boxWLocal, tabH, 14 * u);
     ctx.fill();
-    ctx.font = `600 ${Math.round(16 * u)}px ${MONO_FONT_STACK}`;
+    ctx.font = `600 ${Math.round(15 * u)}px ${MONO_FONT_STACK}`;
     ctx.fillStyle = palette.gutterActive;
     ctx.textBaseline = 'middle';
-    ctx.fillText(program?.fileName || 'heart.js', docBoxX + 24 * u, docBoxY + tabH * 0.5);
+    ctx.fillText(program?.fileName || 'heart.js', boxLeftLocal + 20 * u, boxTopLocal + tabH * 0.5);
 
     if (showMinimap) {
       drawMinimap(
         ctx,
-        docBoxX + docBoxW - 108 * u,
-        docBoxY + tabH + 8 * u,
-        96 * u,
-        docBoxH - tabH - 20 * u,
+        boxLeftLocal + boxWLocal - 86 * u,
+        boxTopLocal + tabH + 8 * u,
+        78 * u,
+        boxHLocal - tabH - 18 * u,
         lines,
         activeLineIdx,
         palette,
@@ -498,21 +639,6 @@ export function renderSceneFrame({
     ctx.restore();
   }
 
-  // Clip lines neatly inside IDE frame box only when IDE box is pulled out so text never overflows borders
-  ctx.save();
-  if (ideChromeAlpha > 0.35) {
-    ctx.beginPath();
-    drawRoundedRect(
-      ctx,
-      docBoxX + 6 * u,
-      docBoxY + 42 * u,
-      docBoxW - (showMinimap ? 116 * u : 14 * u),
-      docBoxH - 48 * u,
-      10 * u
-    );
-    ctx.clip();
-  }
-
   ctx.font = `600 ${fontSize}px ${MONO_FONT_STACK}`;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
@@ -520,20 +646,43 @@ export function renderSceneFrame({
   let activeCol = 1;
   const oldLineMinOpacity = lerp(0.38, 0.12, focusDepthBlur);
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+  // Track cumulative typed chars across wrapped sub-rows for each source line
+  const lineProgressCache = new Map();
+  let accSubCharsForLine = new Map();
+
+  for (let rIdx = 0; rIdx < visualRows.length; rIdx += 1) {
+    const item = visualRows[rIdx];
+    const { line, lineIdx, subIdx, subRow } = item;
     if (time < line.start) continue;
 
-    const lineY = (i * lineH) - cam.camY * u;
-    if (Math.abs(lineY) > height * 0.95) continue;
+    const rowY = rIdx * lineH - verticalCamOffset;
+    if (Math.abs(rowY) > height * 0.95) continue;
 
-    const progress = computeLineTypingProgress(line, time, tempoMult, speedScale);
-    const isActiveLine = i === activeLineIdx && cam.outroProgress < 0.2;
+    let progress = lineProgressCache.get(lineIdx);
+    if (!progress) {
+      progress = computeLineTypingProgress(line, time, tempoMult, speedScale);
+      lineProgressCache.set(lineIdx, progress);
+    }
+
+    const prevCharsConsumed = accSubCharsForLine.get(lineIdx) || 0;
+    const rowCharLen = subRow.charCount;
+    accSubCharsForLine.set(lineIdx, prevCharsConsumed + rowCharLen);
+
+    const visibleInThisRow = clamp(progress.visibleChars - prevCharsConsumed, 0, rowCharLen);
+    if (subIdx > 0 && visibleInThisRow === 0 && !progress.typingDone) continue;
+
+    const isActiveLine = lineIdx === activeLineIdx && cam.outroProgress < 0.2;
+    const isActiveSubRow = isActiveLine && (
+      (progress.visibleChars > prevCharsConsumed && progress.visibleChars <= prevCharsConsumed + rowCharLen) ||
+      (subIdx === item.subCount - 1 && progress.typingDone) ||
+      (subIdx === 0 && progress.visibleChars <= prevCharsConsumed + rowCharLen)
+    );
+
     if (isActiveLine) {
       activeCol = progress.visibleChars + 1;
     }
 
-    const lineDist = Math.abs(i - activeLineIdx);
+    const lineDist = Math.abs(lineIdx - activeLineIdx);
     const baseOpacity = isActiveLine
       ? 1.0
       : Math.max(oldLineMinOpacity, lerp(0.58, 0.38, focusDepthBlur) - lineDist * 0.11);
@@ -541,50 +690,37 @@ export function renderSceneFrame({
     if (isActiveLine) {
       ctx.save();
       ctx.fillStyle = palette.activeLineBg;
-      ctx.fillRect(docLeftOffset - 90 * u, lineY - lineH * 0.44, 1800 * u, lineH * 0.88);
+      ctx.fillRect(-bounds.gutterPx + 6 * u, rowY - lineH * 0.44, bounds.maxWorldLineW + bounds.gutterPx, lineH * 0.88);
       ctx.restore();
     }
 
     const isSplitDiff = palette.gitDiffMode || layoutVariant === 'split-diff';
-    if (showLineNumbers) {
+    if (showLineNumbers && subIdx === 0) {
       ctx.save();
-      ctx.font = `500 ${Math.round(20 * fontScale * u)}px ${MONO_FONT_STACK}`;
+      ctx.font = `500 ${Math.round(18 * fontScale * u)}px ${MONO_FONT_STACK}`;
       ctx.fillStyle = isActiveLine ? palette.gutterActive : palette.gutterText;
-      ctx.globalAlpha = (isActiveLine ? 0.88 : 0.4) * masterFadeOut;
+      ctx.globalAlpha = (isActiveLine ? 0.88 : 0.42) * masterFadeOut;
       ctx.textAlign = 'right';
-      const numLabel = String(i + 1).padStart(2, '0');
-      ctx.fillText(numLabel, docLeftOffset - 26 * u, lineY);
+      const numLabel = String(lineIdx + 1).padStart(2, '0');
+      ctx.fillText(numLabel, -20 * u, rowY);
 
       if (isSplitDiff) {
-        ctx.font = `700 ${Math.round(20 * fontScale * u)}px ${MONO_FONT_STACK}`;
+        ctx.font = `700 ${Math.round(18 * fontScale * u)}px ${MONO_FONT_STACK}`;
         ctx.fillStyle = isActiveLine ? palette.tokens.diffAdd : palette.tokens.diffRemove;
         ctx.globalAlpha = (isActiveLine ? 0.95 : 0.36) * masterFadeOut;
-        ctx.fillText(isActiveLine ? '+' : '-', docLeftOffset - 8 * u, lineY);
+        ctx.fillText(isActiveLine ? '+' : '-', -6 * u, rowY);
       }
       ctx.restore();
     }
 
-    if (palette.id === 'tokyo-midnight-ide' && i > 0) {
-      ctx.save();
-      ctx.strokeStyle = palette.ideBorder;
-      ctx.globalAlpha = 0.28 * masterFadeOut;
-      ctx.lineWidth = 1.2 * u;
-      ctx.beginPath();
-      ctx.moveTo(docLeftOffset + 12 * u, lineY - lineH * 0.5);
-      ctx.lineTo(docLeftOffset + 12 * u, lineY + lineH * 0.5);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Per-line entry transitions (vertical mask reveal / glitch micro shift)
     const activeTransition = line.lineTransition || transitionStyle;
     const lineAge = Math.max(0, time - line.start);
-    let drawY = lineY;
+    let drawY = rowY;
     let glitchOffsetX = 0;
 
     if (activeTransition === 'vertical-mask' && lineAge < 0.25) {
       const mT = easeOutExpo(lineAge / 0.25);
-      drawY = lineY + (1 - mT) * 14 * u;
+      drawY = rowY + (1 - mT) * 12 * u;
     }
 
     const effectiveGlitch = Math.max(glitchIntensity, line.glitchBoost || 0);
@@ -593,29 +729,29 @@ export function renderSceneFrame({
       isActiveLine &&
       (lineAge < 0.22 || safeAudio.beatImpulse > 0.65)
     ) {
-      glitchOffsetX = Math.sin(time * 95) * (2.5 + effectiveGlitch * 4) * u;
+      glitchOffsetX = Math.sin(time * 95) * (2.5 + effectiveGlitch * 3.5) * u;
     }
 
     ctx.save();
     ctx.font = `600 ${fontSize}px ${MONO_FONT_STACK}`;
     ctx.textAlign = 'left';
 
-    if (Math.abs(glitchOffsetX) > 0.2) {
-      // Crisp micro chromatic aberration offset ONLY during beat/glitch frame (zero blur orbs)
+    if (Math.abs(glitchOffsetX) > 0.2 && visibleInThisRow > 0) {
       ctx.globalAlpha = 0.42 * masterFadeOut;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(line.fullText.slice(0, progress.visibleChars), docLeftOffset + glitchOffsetX, drawY);
+      ctx.fillText(subRow.text.slice(0, visibleInThisRow), glitchOffsetX, drawY);
       ctx.fillStyle = '#ef4444';
-      ctx.fillText(line.fullText.slice(0, progress.visibleChars), docLeftOffset - glitchOffsetX, drawY);
+      ctx.fillText(subRow.text.slice(0, visibleInThisRow), -glitchOffsetX, drawY);
     }
 
     const cursorHex = line.lineAccentColor || palette.cursorColor;
-    const endCursorX = drawSyntaxTokensWithPopIn(
+    const endCursorX = drawSyntaxRowTokens(
       ctx,
-      line,
-      progress.visibleChars,
+      subRow.tokens,
+      visibleInThisRow,
+      line.lineAccentColor,
       progress.lastCharAgeSec,
-      docLeftOffset,
+      0,
       drawY,
       palette,
       u,
@@ -623,10 +759,10 @@ export function renderSceneFrame({
     );
     ctx.restore();
 
-    if (isActiveLine) {
+    if (isActiveSubRow) {
       drawStyledCursor(
         ctx,
-        endCursorX + 3 * u,
+        endCursorX + 2 * u,
         drawY,
         fontSize,
         cursorHex,
@@ -638,10 +774,8 @@ export function renderSceneFrame({
     }
   }
 
-  ctx.restore(); // End optional IDE frame clip
   ctx.restore(); // End Virtual Camera Transform
 
-  // Subtle CRT scanlines on Noir theme OR Retro CRT Hacker text direction
   const scanAlpha = palette.scanlines ? 0.04 : clamp(Number(studioOptions.scanlineIntensity || 0), 0, 0.08);
   if (scanAlpha > 0.005) {
     ctx.save();
@@ -653,7 +787,6 @@ export function renderSceneFrame({
     ctx.restore();
   }
 
-  // Optional crisp fine film grain (disabled cleanly in Apple Keynote mode)
   if (studioOptions.filmGrain) {
     const grain = getSubtleGrainTile();
     if (grain) {
@@ -668,7 +801,6 @@ export function renderSceneFrame({
     }
   }
 
-  // Top & Bottom Editorial Vignette Fade (depth scaled by focusDepthBlur)
   const vigH = height * (0.12 + focusDepthBlur * 0.12);
   const topVig = ctx.createLinearGradient(0, 0, 0, vigH);
   topVig.addColorStop(0, hexToRgba(palette.bg, 0.96));
@@ -697,7 +829,6 @@ export function renderSceneFrame({
     );
   }
 
-  // Minimal 1px IDE bottom status strip
   const statusH = 34 * u;
   const statusY = height - statusH;
   ctx.save();

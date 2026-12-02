@@ -644,4 +644,16 @@ router.all('/am-premium', async (req, res) => {
   }
 });
 
+// ==========================================
+// 11. KUROBOT & AUTO-LYRIC TRANSCRIPTION PROXY
+// ==========================================
+router.all('/chat', async (req, res) => {
+  try {
+    const handler = (await import('../../../api/chat.js')).default;
+    return handler(req, res);
+  } catch (err) {
+    return res.status(500).json({ ok: false, success: false, message: err.message || 'Gagal memuat handler chat/transcribe.' });
+  }
+});
+
 export default router;
