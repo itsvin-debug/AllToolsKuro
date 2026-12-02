@@ -1,89 +1,36 @@
 import { parseTimestampToSec, formatSecToMMSS } from './audioAnalyzer.js';
 
 export const SAMPLE_LYRICS_PRESET = [
-  '[00:00.00] When the city lights fade into static noise',
-  '[00:03.20] Write the rhythm in code until the baseline drops',
+  '[00:00.50] If you ever wonder where the quiet goes',
+  '[00:03.40] Write our midnight promises inside the code',
   '',
-  '[00:07.10] Every heartbeat syncs inside the glowing frame',
-  '[00:10.40] Watch the typographic shadow cut across the dark',
-  '',
-  '[00:14.20] Hold the silence before the neon chorus hits',
-  '[00:17.60] We turn midnight lyrics into living motion'
+  '[00:07.80] Every heartbeat echoes through the amber glow',
+  '[00:10.90] Still waiting on a signal in the falling snow'
 ].join('\n');
 
 const LRC_TIMESTAMP_RE = /^\[(\d{1,3}:\d{2}(?:[.,]\d{1,3})?)\]\s*(.*)$/;
 const LRC_META_TAG_RE = /^\[(ti|ar|al|by|offset|re|ve):.*\]$/i;
 
-const STYLE_CYCLE = [
-  'cyber-code',
-  'editorial-kinetic',
-  'phonk-bass-drop',
-  'karaoke-glass',
-  'depth-3d-fly',
-  'anime-sakura-hud',
-  'brutalist-poster',
-  'lofi-wave'
-];
-
-const ANIM_CYCLE = [
-  'spring-pop',
-  'slam-impact',
-  'typewriter-cursor',
-  'word-stagger',
-  'depth-fly',
-  'wave-drift'
-];
-
 /**
- * Pick the longest meaningful word in a lyric line so kinetic presets have a crisp keyword highlight.
- */
-export function inferHighlightWord(text, accentSeed = 0) {
-  const words = String(text || '')
-    .trim()
-    .split(/\s+/)
-    .map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
-    .filter(Boolean);
-
-  if (words.length === 0) return '';
-  if (words.length === 1) return words[0];
-
-  const longWords = words.filter((w) => w.length >= 4);
-  const candidates = longWords.length > 0 ? longWords : words;
-  candidates.sort((a, b) => b.length - a.length);
-  return candidates[accentSeed % Math.min(2, candidates.length)] || candidates[0];
-}
-
-function buildAutoCodeSnippet(text, index, total, bpm) {
-  const safeText = String(text || '').replace(/'/g, '').slice(0, 26);
-  const beatStep = index + 1;
-  return `track.cue(${beatStep}/${Math.max(1, total)}, "${safeText}") // ${Math.round(bpm || 120)} BPM`;
-}
-
-/**
- * Parse plain lyrics (blank line = instrumental gap / verse break) or .LRC timestamps into cues.
- * When sound duration or explicit targetDurationSec is available, untimed lines scale proportionally.
+ * Parse plain lyrics (blank line = instrumental gap / breath) or .LRC timestamps into cues.
  */
 export function parseLyricsInput(rawText, options = {}) {
-  const bpm = Number.isFinite(Number(options.bpm)) ? Math.max(40, Math.min(240, Number(options.bpm))) : 120;
+  const bpm = Number.isFinite(Number(options.bpm)) ? Math.max(40, Math.min(240, Number(options.bpm))) : 115;
   const targetDurationSec = Number.isFinite(Number(options.targetDurationSec)) && Number(options.targetDurationSec) > 0
     ? Number(options.targetDurationSec)
     : 0;
-  const accentColor = typeof options.accentColor === 'string' && options.accentColor.trim()
-    ? options.accentColor.trim()
-    : '#FFE500';
-  const presetMode = options.preset || 'auto-mix';
 
   const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n');
   const rawLines = normalized.split('\n');
 
   const parsedRows = [];
   let hasAnyTimestamp = false;
-  let pendingInstrumentalGap = false;
+  let pendingGap = false;
 
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i].trim();
     if (!line) {
-      pendingInstrumentalGap = true;
+      pendingGap = true;
       continue;
     }
     if (LRC_META_TAG_RE.test(line)) {
@@ -100,10 +47,10 @@ export function parseLyricsInput(rawText, options = {}) {
           text,
           startSec,
           hasExplicitTime: true,
-          gapBefore: pendingInstrumentalGap,
+          gapBefore: pendingGap,
           sourceLine: i + 1
         });
-        pendingInstrumentalGap = false;
+        pendingGap = false;
         continue;
       }
     }
@@ -112,10 +59,10 @@ export function parseLyricsInput(rawText, options = {}) {
       text: line,
       startSec: null,
       hasExplicitTime: false,
-      gapBefore: pendingInstrumentalGap,
+      gapBefore: pendingGap,
       sourceLine: i + 1
     });
-    pendingInstrumentalGap = false;
+    pendingGap = false;
   }
 
   if (parsedRows.length === 0) {
@@ -128,11 +75,10 @@ export function parseLyricsInput(rawText, options = {}) {
   }
 
   const beatSec = 60 / bpm;
-  const defaultLineSpan = Math.max(2.1, Math.min(4.2, beatSec * 6));
-  const defaultGapSpan = Math.max(0.6, Math.min(1.6, beatSec * 1.5));
+  const defaultLineSpan = Math.max(2.2, Math.min(4.0, beatSec * 5.8));
+  const defaultGapSpan = Math.max(1.2, Math.min(2.2, beatSec * 2.4));
 
   if (hasAnyTimestamp) {
-    // Fill any untimed lines interleaved inside a partially timed sheet.
     let cursor = 0;
     for (let i = 0; i < parsedRows.length; i += 1) {
       const row = parsedRows[i];
@@ -145,21 +91,22 @@ export function parseLyricsInput(rawText, options = {}) {
     }
     parsedRows.sort((a, b) => a.startSec - b.startSec);
   } else {
-    // Plain lyrics mode: space lines cleanly, adding instrumental breath pauses at blank lines.
+    // Plain lyrics mode: space lines proportionally with blank-line instrumental gaps.
     const wordCounts = parsedRows.map((row) => Math.max(1, row.text.split(/\s+/).length));
     const units = parsedRows.map((row, idx) => {
-      const weight = 0.75 + Math.min(2.2, wordCounts[idx] * 0.24);
-      const gap = idx > 0 && row.gapBefore ? 0.45 : 0;
+      const weight = 0.8 + Math.min(2.2, wordCounts[idx] * 0.24);
+      const gap = idx > 0 && row.gapBefore ? 0.65 : 0;
       return { weight, gap };
     });
 
     const naturalPerUnit = defaultLineSpan * 0.85;
     const naturalTotal = units.reduce((acc, u) => acc + (u.weight + u.gap) * naturalPerUnit, 0);
-    const totalSpan = targetDurationSec > 0 ? Math.max(4, targetDurationSec) : Math.max(8, naturalTotal);
+    // Reserve ~14% tail for cinematic zoom-out + integrated terminal outro when fitting audio
+    const contentSpan = targetDurationSec > 0 ? Math.max(4, targetDurationSec * 0.86) : Math.max(8, naturalTotal);
     const totalUnits = units.reduce((acc, u) => acc + u.weight + u.gap, 0) || 1;
-    const secPerUnit = totalSpan / totalUnits;
+    const secPerUnit = contentSpan / totalUnits;
 
-    let t = 0;
+    let t = 0.4;
     for (let i = 0; i < parsedRows.length; i += 1) {
       t += units[i].gap * secPerUnit;
       parsedRows[i].startSec = Number(t.toFixed(3));
@@ -171,18 +118,12 @@ export function parseLyricsInput(rawText, options = {}) {
     const nextRow = parsedRows[idx + 1];
     let endSec;
     if (nextRow) {
-      const gapCut = nextRow.gapBefore ? Math.min(0.65, (nextRow.startSec - row.startSec) * 0.25) : 0.06;
-      endSec = Math.max(row.startSec + 0.65, nextRow.startSec - gapCut);
+      const gapCut = nextRow.gapBefore ? Math.min(1.1, (nextRow.startSec - row.startSec) * 0.35) : 0.12;
+      endSec = Math.max(row.startSec + 0.7, nextRow.startSec - gapCut);
     } else {
-      const minTail = row.startSec + Math.max(2.6, defaultLineSpan);
-      endSec = targetDurationSec > row.startSec + 0.8 ? targetDurationSec : minTail;
+      const tailTarget = targetDurationSec > 0 ? targetDurationSec * 0.86 : row.startSec + Math.max(2.6, defaultLineSpan);
+      endSec = Math.max(row.startSec + 1.2, tailTarget);
     }
-
-    const style = presetMode === 'auto-mix'
-      ? STYLE_CYCLE[idx % STYLE_CYCLE.length]
-      : presetMode;
-
-    const anim = ANIM_CYCLE[idx % ANIM_CYCLE.length];
 
     return {
       id: `cue_${idx + 1}`,
@@ -190,30 +131,25 @@ export function parseLyricsInput(rawText, options = {}) {
       start: Number(row.startSec.toFixed(3)),
       end: Number(endSec.toFixed(3)),
       text: row.text,
-      highlight: inferHighlightWord(row.text, idx),
-      style,
-      anim,
-      accentColor,
-      codeSnippet: buildAutoCodeSnippet(row.text, idx, parsedRows.length, bpm),
       gapBefore: Boolean(row.gapBefore)
     };
   });
 
   const lastCueEnd = cues[cues.length - 1]?.end || 8;
   const totalDurationSec = targetDurationSec > 0
-    ? Math.max(targetDurationSec, hasAnyTimestamp ? lastCueEnd : targetDurationSec)
-    : Math.max(lastCueEnd + 0.4, 8);
+    ? Math.max(targetDurationSec, lastCueEnd + 0.8)
+    : Number((lastCueEnd + 0.5).toFixed(3));
 
   return {
     cues,
-    totalDurationSec: Number(totalDurationSec.toFixed(3)),
+    totalDurationSec,
     hasTimestamps: hasAnyTimestamp,
     bpm
   };
 }
 
 /**
- * Stamp a line index inside raw lyric text with `[mm:ss.xx]` for interactive Tap-Sync.
+ * Stamps a raw line index with `[mm:ss.xx]` for interactive Tap-Sync beat timing.
  */
 export function tapSyncSetLineTimestamp(rawText, targetLineIdx, timeSec) {
   const safeSec = Math.max(0, Number(timeSec) || 0);
@@ -256,11 +192,12 @@ export function getDisplayLineIndexes(rawText) {
     const match = trimmed.match(LRC_TIMESTAMP_RE);
     const text = match ? match[2].trim() : trimmed;
     if (!text) continue;
+    const sec = match ? parseTimestampToSec(match[1].replace(',', '.')) : null;
     result.push({
       rawIndex: i,
       text,
-      timestampSec: match ? parseTimestampToSec(match[1].replace(',', '.')) : null,
-      formattedTime: match ? formatSecToMMSS(parseTimestampToSec(match[1].replace(',', '.'))) : null
+      timestampSec: sec,
+      formattedTime: sec !== null ? formatSecToMMSS(sec) : null
     });
   }
   return result;

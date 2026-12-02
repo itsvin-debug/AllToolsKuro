@@ -1,4 +1,6 @@
 export { LyricMotionView } from './LyricMotionView.jsx';
-export { KINETIC_SKILL_MARKDOWN, SKILL_DEFAULT_PHYSICS, buildAiPromptWithSkill } from './skillBridge.js';
-export { MOTION_PRESETS, renderSceneFrame } from './sceneRenderers.js';
+export { KINETIC_SKILL_MARKDOWN, SKILL_CAMERA_CONFIG, SKILL_PALETTES, buildAiPromptWithSkill } from './skillBridge.js';
+export { SUPPORTED_CODE_LANGUAGES, compileLyricsToCodeProgram, compileChoreographyCode } from './lyricToCodeCompiler.js';
+export { bakeCameraTrajectory, sampleCameraAtTime, stepSpringScalar } from './cameraRig.js';
+export { CINEMA_CODE_STYLES, MOTION_PRESETS, renderSceneFrame } from './sceneRenderers.js';
 export { ASPECT_RATIO_PRESETS, EXPORT_CONFIG, exportKineticVideo1080p } from './videoExporter.js';

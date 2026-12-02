@@ -1,91 +1,35 @@
-import {
-  clamp,
-  lerp,
-  easeOutExpo,
-  easeInQuart,
-  easeOutBack,
-  springAt,
-  createSeededRandom,
-  computeTempoMultiplier
-} from './motionPhysics.js';
-import { formatSecToMMSS } from './audioAnalyzer.js';
+import { clamp, easeOutExpo, lerp } from './motionPhysics.js';
+import { SKILL_PALETTES, SKILL_CAMERA_CONFIG } from './skillConfig.js';
+import { computeLineTypingProgress } from './lyricToCodeCompiler.js';
+import { CANONICAL_CODE_METRICS, sampleCameraAtTime } from './cameraRig.js';
 
-export const MOTION_PRESETS = [
-  {
-    id: 'auto-mix',
-    name: 'Auto-Dynamic Mix',
-    desc: 'Rotasi otomatis antar preset per baris mengikuti ketukan BPM & energi audio'
-  },
-  {
-    id: 'cyber-code',
-    name: 'Cyber Code Terminal',
-    desc: 'Window IDE gelap dengan syntax highlighting, cursor ketik & kode per baris'
-  },
-  {
-    id: 'editorial-kinetic',
-    name: 'Editorial Magazine',
-    desc: 'Tipografi kontras tinggi bergaya majalah & spotlight kata kunci spring physics'
-  },
-  {
-    id: 'phonk-bass-drop',
-    name: 'Phonk Bass Drop',
-    desc: 'Dampak hentakan kick, getaran kamera mikro, RGB split & cincin shockwave'
-  },
-  {
-    id: 'karaoke-glass',
-    name: 'Karaoke Glass Bar',
-    desc: 'Panel kaca modern dengan bar progres kata demi kata & preview baris berikutnya'
-  },
-  {
-    id: 'depth-3d-fly',
-    name: '3D Depth Fly',
-    desc: 'Layer bayangan paralaks 3 lapis dengan fokus tajam & kabur kedalaman'
-  },
-  {
-    id: 'anime-sakura-hud',
-    name: 'Anime Sakura HUD',
-    desc: 'Bunga sakura melayang, bingkai bidik mecha & telemetri bab lagu'
-  },
-  {
-    id: 'brutalist-poster',
-    name: 'Brutalist Poster',
-    desc: 'Kertas kontras tajam, border hitam tebal, stiker badge & animasi stamp keras'
-  },
-  {
-    id: 'lofi-wave',
-    name: 'Lo-Fi Oscilloscope',
-    desc: 'Gelombang audio analog hangat, garis scan retro & drift lembut santai'
-  }
-];
+export const CINEMA_CODE_STYLES = Object.values(SKILL_PALETTES).map((p) => ({
+  id: p.id,
+  name: p.name,
+  desc: p.desc,
+  bg: p.bg,
+  cursorColor: p.cursorColor,
+  isLight: p.isLight
+}));
 
-let cachedGrainCanvas = null;
+// Keep alias for external imports
+export const MOTION_PRESETS = CINEMA_CODE_STYLES;
 
-function getGrainPatternCanvas() {
-  if (cachedGrainCanvas) return cachedGrainCanvas;
-  if (typeof document === 'undefined') return null;
+const MONO_FONT_STACK = '"JetBrains Mono", "Fira Code", "Cascadia Code", "SF Mono", Consolas, monospace';
 
-  const tile = document.createElement('canvas');
-  tile.width = 160;
-  tile.height = 160;
-  const gctx = tile.getContext('2d');
-  if (!gctx) return null;
-
-  const img = gctx.createImageData(160, 160);
-  const rand = createSeededRandom(424242);
-  for (let i = 0; i < img.data.length; i += 4) {
-    const shade = Math.floor(rand() * 255);
-    img.data[i] = shade;
-    img.data[i + 1] = shade;
-    img.data[i + 2] = shade;
-    img.data[i + 3] = 18;
-  }
-  gctx.putImageData(img, 0, 0);
-  cachedGrainCanvas = tile;
-  return tile;
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || '#050507').replace('#', '');
+  const full = clean.length === 3
+    ? clean.split('').map((ch) => ch + ch).join('')
+    : clean.padEnd(6, '0').slice(0, 6);
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1)})`;
 }
 
 function drawRoundedRect(ctx, x, y, w, h, r) {
-  const radius = Math.min(r, w * 0.5, h * 0.5);
+  const radius = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
   ctx.beginPath();
   ctx.moveTo(x + radius, y);
   ctx.arcTo(x + w, y, x + w, y + h, radius);
@@ -95,685 +39,211 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function wrapWordsIntoLines(ctx, words, maxWidth, font, spaceWidth) {
-  ctx.font = font;
-  const lines = [];
-  let current = [];
-  let currentW = 0;
+function drawSyntaxTokensWithPopIn(ctx, line, visibleChars, lastCharAgeSec, startX, baselineY, palette, unitScale, lineOpacity) {
+  const tokens = line.tokens || [];
+  const cursorColorMap = palette.tokens || {};
+  let charIdx = 0;
+  let drawX = startX;
+  const popWindowSec = SKILL_CAMERA_CONFIG.charPopMs / 1000;
 
-  for (let i = 0; i < words.length; i += 1) {
-    const word = words[i];
-    const w = ctx.measureText(word).width;
-    const nextW = current.length === 0 ? w : currentW + spaceWidth + w;
-    if (current.length > 0 && nextW > maxWidth) {
-      lines.push(current);
-      current = [{ word, width: w, index: i }];
-      currentW = w;
-    } else {
-      current.push({ word, width: w, index: i });
-      currentW = nextW;
+  for (let tIdx = 0; tIdx < tokens.length; tIdx += 1) {
+    if (charIdx >= visibleChars) break;
+    const tok = tokens[tIdx];
+    const chars = Array.from(String(tok.text ?? ''));
+    const tokColor = cursorColorMap[tok.type] || palette.gutterActive;
+    const remaining = visibleChars - charIdx;
+    const takeCount = Math.min(chars.length, remaining);
+    const sliceChars = chars.slice(0, takeCount);
+
+    // Draw bulk settled characters cleanly, reserving micro pop-in strictly for the newest character
+    const isEndToken = charIdx + takeCount === visibleChars && takeCount > 0;
+    const stableCount = isEndToken && lastCharAgeSec < popWindowSec ? takeCount - 1 : takeCount;
+
+    if (stableCount > 0) {
+      const stableText = sliceChars.slice(0, stableCount).join('');
+      ctx.globalAlpha = lineOpacity;
+      ctx.fillStyle = tokColor;
+      ctx.fillText(stableText, drawX, baselineY);
+      drawX += ctx.measureText(stableText).width;
     }
+
+    if (stableCount < takeCount) {
+      const popChar = sliceChars[sliceChars.length - 1];
+      const popT = clamp(lastCharAgeSec / popWindowSec, 0, 1);
+      const ease = easeOutExpo(popT);
+      const liftY = (1 - ease) * 2.4 * unitScale;
+      ctx.globalAlpha = lineOpacity * lerp(0.25, 1, ease);
+      ctx.fillStyle = tokColor;
+      ctx.fillText(popChar, drawX, baselineY + liftY);
+      drawX += ctx.measureText(popChar).width;
+    }
+
+    charIdx += takeCount;
   }
-  if (current.length > 0) lines.push(current);
-  return lines;
+
+  return drawX;
 }
 
-function normalizeHighlightToken(value) {
-  return String(value || '')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, '');
+function drawLocalizedCursor(ctx, x, centerY, fontSize, palette, unitScale, timeSec, isActivelyTyping) {
+  const blinkAlpha = isActivelyTyping ? 1.0 : Math.sin(timeSec * 6.2) > -0.25 ? 0.95 : 0.18;
+  if (blinkAlpha <= 0.05) return;
+
+  const cursorW = (palette.id === 'tokyo-midnight-ide' ? 4 : 15) * unitScale;
+  const cursorH = fontSize * 1.06;
+  const cy = centerY - cursorH * 0.5;
+
+  // Tight localized soft cursor bloom ONLY around cursor tip (radius ~ 18px)
+  ctx.save();
+  const bloomR = 18 * unitScale;
+  const glow = ctx.createRadialGradient(x + cursorW * 0.5, centerY, 1 * unitScale, x + cursorW * 0.5, centerY, bloomR);
+  glow.addColorStop(0, hexToRgba(palette.cursorColor, 0.36 * blinkAlpha));
+  glow.addColorStop(1, hexToRgba(palette.cursorColor, 0));
+  ctx.fillStyle = glow;
+  ctx.fillRect(x - bloomR, centerY - bloomR, bloomR * 2 + cursorW, bloomR * 2);
+
+  ctx.globalAlpha = blinkAlpha;
+  ctx.fillStyle = palette.cursorColor;
+  drawRoundedRect(ctx, x, cy, cursorW, cursorH, 2.5 * unitScale);
+  ctx.fill();
+  ctx.restore();
 }
 
-function findActiveCueState(cues, timeSec) {
-  if (!Array.isArray(cues) || cues.length === 0) {
-    return { activeCue: null, nextCue: null, prevCue: null };
-  }
-  let activeCue = null;
-  let nextCue = null;
-  let prevCue = null;
+function drawMinimap(ctx, x, y, w, h, lines, activeLineIdx, palette, unitScale, alpha) {
+  if (alpha <= 0.02) return;
+  ctx.save();
+  ctx.globalAlpha = alpha * 0.85;
+  ctx.fillStyle = palette.ideBorder;
+  ctx.fillRect(x, y, 1, h);
 
-  for (let i = 0; i < cues.length; i += 1) {
-    const cue = cues[i];
-    if (timeSec >= cue.start && timeSec <= cue.end) {
-      activeCue = cue;
-      prevCue = i > 0 ? cues[i - 1] : null;
-      nextCue = i + 1 < cues.length ? cues[i + 1] : null;
-      break;
-    }
-    if (cue.start > timeSec && !nextCue) {
-      nextCue = cue;
-      prevCue = i > 0 ? cues[i - 1] : null;
-      break;
-    }
-  }
+  const count = Math.max(1, lines.length);
+  const rowStep = Math.min(8 * unitScale, (h - 24 * unitScale) / count);
 
-  if (!activeCue && !nextCue) {
-    prevCue = cues[cues.length - 1];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const barW = clamp((line.charCount / 52) * (w - 16 * unitScale), 12 * unitScale, w - 16 * unitScale);
+    const ry = y + 14 * unitScale + i * rowStep;
+    ctx.fillStyle = i === activeLineIdx ? palette.cursorColor : palette.gutterText;
+    ctx.globalAlpha = i === activeLineIdx ? alpha * 0.9 : alpha * 0.42;
+    ctx.fillRect(x + 8 * unitScale, ry, barW, Math.max(2 * unitScale, rowStep * 0.55));
   }
-  return { activeCue, nextCue, prevCue };
+  ctx.restore();
 }
 
-function resolveCuePreset(selectedPreset, cue) {
-  if (selectedPreset && selectedPreset !== 'auto-mix') {
-    return selectedPreset;
-  }
-  return cue?.style || 'cyber-code';
-}
+function drawIntegratedTerminalOutro(ctx, frameX, termY, frameW, termH, outro, outroProgress, palette, unitScale, timeSec) {
+  if (!outro || outroProgress <= 0.02) return;
 
-function drawBackgroundAndOrbs(ctx, width, height, u, time, style, accent, audio) {
-  const bass = audio.bass || 0;
-  const beat = audio.beatImpulse || 0;
-
-  if (style === 'brutalist-poster') {
-    ctx.fillStyle = '#F7F5EE';
-    ctx.fillRect(0, 0, width, height);
-
-    // Bold architectural cross grid for poster layout
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.10)';
-    ctx.lineWidth = Math.max(1.5, 2 * u);
-    const step = 110 * u;
-    for (let x = step; x < width; x += step) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = step; y < height; y += step) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-
-    // Accent geometric slab punching on kick
-    ctx.save();
-    ctx.fillStyle = accent;
-    const ribbonH = (26 + beat * 16) * u;
-    ctx.fillRect(0, 0, width, ribbonH);
-    ctx.fillRect(0, height - ribbonH, width, ribbonH);
-    ctx.restore();
-    return;
-  }
-
-  if (style === 'editorial-kinetic') {
-    const grad = ctx.createLinearGradient(0, 0, width * 0.6, height);
-    grad.addColorStop(0, '#0E1015');
-    grad.addColorStop(0.55, '#151923');
-    grad.addColorStop(1, '#090B0E');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
-
-    const glowR = (380 + bass * 180) * u;
-    const rad = ctx.createRadialGradient(
-      width * (0.5 + Math.sin(time * 0.4) * 0.08),
-      height * 0.44,
-      20 * u,
-      width * 0.5,
-      height * 0.44,
-      glowR
-    );
-    rad.addColorStop(0, `${accent}33`);
-    rad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = rad;
-    ctx.fillRect(0, 0, width, height);
-    return;
-  }
-
-  if (style === 'anime-sakura-hud') {
-    const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0, '#130D21');
-    grad.addColorStop(0.55, '#241438');
-    grad.addColorStop(1, '#0E0A18');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
-
-    const orbR = (360 + bass * 200) * u;
-    const rad = ctx.createRadialGradient(width * 0.5, height * 0.42, 10 * u, width * 0.5, height * 0.42, orbR);
-    rad.addColorStop(0, 'rgba(255, 118, 168, 0.35)');
-    rad.addColorStop(0.5, `${accent}1F`);
-    rad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = rad;
-    ctx.fillRect(0, 0, width, height);
-    return;
-  }
-
-  if (style === 'lofi-wave') {
-    const grad = ctx.createLinearGradient(0, 0, width, height);
-    grad.addColorStop(0, '#1B1523');
-    grad.addColorStop(0.5, '#291D34');
-    grad.addColorStop(1, '#12101A');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
-
-    const sunY = height * 0.36;
-    const sunR = (150 + bass * 22) * u;
-    const sunGrad = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
-    sunGrad.addColorStop(0, '#FDBA74');
-    sunGrad.addColorStop(1, '#F43F5E');
-    ctx.save();
-    ctx.globalAlpha = 0.24;
-    ctx.fillStyle = sunGrad;
-    ctx.beginPath();
-    ctx.arc(width * 0.5, sunY, sunR, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    return;
-  }
-
-  // Dark studio gradient base for cyber-code, phonk-bass-drop, karaoke-glass, depth-3d-fly
-  const baseBg = ctx.createLinearGradient(0, 0, 0, height);
-  baseBg.addColorStop(0, style === 'phonk-bass-drop' ? '#07040C' : '#060A14');
-  baseBg.addColorStop(0.5, style === 'karaoke-glass' ? '#111936' : '#0C1222');
-  baseBg.addColorStop(1, '#04060C');
-  ctx.fillStyle = baseBg;
-  ctx.fillRect(0, 0, width, height);
-
-  const pulseRadius = (340 + bass * 230 + beat * 90) * u;
-  const cx = width * (0.5 + Math.cos(time * 0.5) * 0.08);
-  const cy = height * (0.46 + Math.sin(time * 0.4) * 0.06);
-  const rad = ctx.createRadialGradient(cx, cy, 12 * u, cx, cy, pulseRadius);
-  rad.addColorStop(0, `${accent}44`);
-  rad.addColorStop(0.6, `${accent}14`);
-  rad.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = rad;
-  ctx.fillRect(0, 0, width, height);
-}
-
-function drawAmbientWorld(ctx, width, height, u, time, style, accent, audio) {
-  const rand = createSeededRandom(9001);
-  const bass = audio.bass || 0;
-  const beat = audio.beatImpulse || 0;
-
-  if (style === 'cyber-code') {
-    // Perspective grid + orbiting spectrum ring
-    ctx.save();
-    ctx.strokeStyle = `${accent}22`;
-    ctx.lineWidth = Math.max(1, 1.4 * u);
-    const gridGap = 86 * u;
-    const scrollY = (time * 32 * u) % gridGap;
-    for (let x = 0; x <= width; x += gridGap) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = scrollY; y <= height; y += gridGap) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  if (style === 'phonk-bass-drop') {
-    // Expanding shockwave ring synced to beat phase
-    const phase = audio.beatPhase || 0;
-    const ringR = (120 + phase * 480) * u;
-    ctx.save();
-    ctx.strokeStyle = accent;
-    ctx.globalAlpha = clamp((1 - phase) * 0.55, 0, 0.55);
-    ctx.lineWidth = (6 + beat * 6) * u;
-    ctx.beginPath();
-    ctx.arc(width * 0.5, height * 0.5, ringR, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  if (style === 'anime-sakura-hud') {
-    // Deterministic floating sakura petals
-    ctx.save();
-    for (let i = 0; i < 24; i += 1) {
-      const startX = rand() * width;
-      const startY = rand() * height;
-      const speedY = (36 + rand() * 55) * u;
-      const driftX = Math.sin(time * (0.9 + rand()) + i) * 34 * u;
-      const px = (startX + driftX + time * 18 * u + width) % width;
-      const py = (startY + time * speedY) % height;
-      const size = (7 + rand() * 8) * u;
-
-      ctx.save();
-      ctx.translate(px, py);
-      ctx.rotate(time * (0.7 + rand()) + i);
-      ctx.fillStyle = i % 3 === 0 ? '#FFB3C6' : '#FF758F';
-      ctx.globalAlpha = 0.55;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, size, size * 0.55, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.restore();
-  }
-
-  if (style === 'lofi-wave') {
-    // Warm multi-ribbon analog oscilloscope across the lower third
-    const spec = audio.spectrum64 || [];
-    ctx.save();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 4 * u;
-    ctx.globalAlpha = 0.72;
-    ctx.beginPath();
-    const baseY = height * 0.72;
-    const samples = 48;
-    for (let i = 0; i <= samples; i += 1) {
-      const ratio = i / samples;
-      const x = ratio * width;
-      const energy = spec[i % spec.length] ?? (0.3 + bass * 0.5);
-      const y = baseY + Math.sin(ratio * Math.PI * 6 + time * 4) * (18 + energy * 68) * u;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-    ctx.restore();
-  } else if (style !== 'brutalist-poster') {
-    // Floating deterministic ambient particles scaled by bass energy
-    ctx.save();
-    for (let i = 0; i < 28; i += 1) {
-      const bx = rand() * width;
-      const by = rand() * height;
-      const speed = (14 + rand() * 28) * u;
-      const py = (by - time * speed + height * 10) % height;
-      const px = bx + Math.sin(time * 0.8 + i) * 14 * u;
-      const r = (2 + rand() * 3.5 + bass * 2.5) * u;
-      ctx.fillStyle = i % 4 === 0 ? accent : '#FFFFFF';
-      ctx.globalAlpha = 0.16 + rand() * 0.28;
-      ctx.beginPath();
-      ctx.arc(px, py, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-}
-
-function drawMidgroundStage(ctx, width, height, u, time, style, accent, cue, nextCue, audio, totalDuration) {
-  const beat = audio.beatImpulse || 0;
-
-  if (style === 'cyber-code') {
-    // Sleek macOS style terminal panel centered softly behind or above lyric focus
-    const boxW = Math.min(width - 96 * u, 880 * u);
-    const boxH = 148 * u;
-    const bx = (width - boxW) * 0.5;
-    const by = height * 0.24 - boxH * 0.5;
-
-    ctx.save();
-    ctx.fillStyle = 'rgba(13, 19, 34, 0.88)';
-    drawRoundedRect(ctx, bx, by, boxW, boxH, 18 * u);
-    ctx.fill();
-    ctx.strokeStyle = `${accent}66`;
-    ctx.lineWidth = 2.5 * u;
-    ctx.stroke();
-
-    // Traffic lights
-    const dots = ['#FF5F56', '#FFBD2E', '#27C93F'];
-    for (let d = 0; d < 3; d += 1) {
-      ctx.fillStyle = dots[d];
-      ctx.beginPath();
-      ctx.arc(bx + (28 + d * 24) * u, by + 26 * u, 7 * u, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.font = `700 ${Math.round(18 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.65)';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('kuro-choreo.ts', bx + boxW - 24 * u, by + 26 * u);
-
-    // Active code line
-    const snippet = cue?.codeSnippet || `engine.sync({ bpm: ${Math.round(audio.bpm || 120)}, time: ${time.toFixed(2)} });`;
-    const charRatio = cue
-      ? clamp((time - cue.start) / Math.min(1.1, Math.max(0.4, (cue.end - cue.start) * 0.5)), 0, 1)
-      : 1;
-    const visibleChars = Math.max(4, Math.floor(snippet.length * charRatio));
-    const shown = snippet.slice(0, visibleChars);
-    const cursor = Math.floor(time * 2.5) % 2 === 0 ? '_' : ' ';
-
-    ctx.font = `600 ${Math.round(24 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = accent;
-    ctx.textAlign = 'left';
-    ctx.fillText(`> ${shown}${cursor}`, bx + 28 * u, by + 94 * u, boxW - 56 * u);
-    ctx.restore();
-    return;
-  }
-
-  if (style === 'karaoke-glass') {
-    const cardW = Math.min(width - 96 * u, 920 * u);
-    const cardH = 380 * u;
-    const cx = (width - cardW) * 0.5;
-    const cy = height * 0.5 - cardH * 0.5;
-
-    ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
-    drawRoundedRect(ctx, cx, cy, cardW, cardH, 28 * u);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-    ctx.lineWidth = 2.5 * u;
-    ctx.stroke();
-
-    if (nextCue?.text) {
-      ctx.font = `600 ${Math.round(24 * u)}px Inter, system-ui, sans-serif`;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.textAlign = 'center';
-      ctx.fillText(`Next: ${nextCue.text}`, width * 0.5, cy + cardH - 38 * u, cardW - 60 * u);
-    }
-    ctx.restore();
-    return;
-  }
-
-  if (style === 'brutalist-poster') {
-    const cardW = Math.min(width - 96 * u, 920 * u);
-    const cardH = 420 * u;
-    const cx = (width - cardW) * 0.5;
-    const cy = height * 0.5 - cardH * 0.5;
-    const bounce = beat * 8 * u;
-
-    ctx.save();
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(cx + 14 * u, cy + 14 * u, cardW, cardH);
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(cx - bounce * 0.25, cy - bounce * 0.25, cardW, cardH);
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 6 * u;
-    ctx.strokeRect(cx - bounce * 0.25, cy - bounce * 0.25, cardW, cardH);
-    ctx.restore();
-    return;
-  }
-
-  if (style === 'anime-sakura-hud') {
-    // Corner reticle brackets
-    const pad = 74 * u;
-    const arm = 48 * u;
-    ctx.save();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 4 * u;
-    ctx.globalAlpha = 0.85;
-    const corners = [
-      [pad, pad, 1, 1],
-      [width - pad, pad, -1, 1],
-      [pad, height - pad, 1, -1],
-      [width - pad, height - pad, -1, -1]
-    ];
-    for (const [x, y, sx, sy] of corners) {
-      ctx.beginPath();
-      ctx.moveTo(x + sx * arm, y);
-      ctx.lineTo(x, y);
-      ctx.lineTo(x, y + sy * arm);
-      ctx.stroke();
-    }
-
-    ctx.font = `700 ${Math.round(20 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = '#F8FAFC';
-    ctx.textAlign = 'left';
-    ctx.fillText(`CH.${String((cue?.index ?? 0) + 1).padStart(2, '0')} // BPM ${Math.round(audio.bpm || 120)}`, pad + 18 * u, pad + 32 * u);
-
-    ctx.textAlign = 'right';
-    ctx.fillText(`${formatSecToMMSS(time)} / ${formatSecToMMSS(totalDuration)}`, width - pad - 18 * u, pad + 32 * u);
-    ctx.restore();
-    return;
-  }
-
-  if (style === 'editorial-kinetic') {
-    const lineW = Math.min(width - 140 * u, 820 * u);
-    const lx = (width - lineW) * 0.5;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-    ctx.lineWidth = 2 * u;
-    ctx.beginPath();
-    ctx.moveTo(lx, height * 0.24);
-    ctx.lineTo(lx + lineW, height * 0.24);
-    ctx.moveTo(lx, height * 0.76);
-    ctx.lineTo(lx + lineW, height * 0.76);
-    ctx.stroke();
-
-    ctx.font = `600 ${Math.round(20 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = 'rgba(255,255,255,0.6)';
-    ctx.textAlign = 'left';
-    ctx.fillText('ISSUE // KINETIC LYRIC EDITION', lx, height * 0.24 - 22 * u);
-    ctx.restore();
-  }
-}
-
-function drawKineticLyricHero(ctx, width, height, u, time, style, accent, cue, audio) {
-  if (!cue || !cue.text) {
-    // Instrumental breather visual pulse
-    const pulse = 0.88 + (audio.bass || 0) * 0.24;
-    ctx.save();
-    ctx.translate(width * 0.5, height * 0.5);
-    ctx.scale(pulse, pulse);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = `700 ${Math.round(26 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = style === 'brutalist-poster' ? '#111827' : 'rgba(255,255,255,0.68)';
-    ctx.fillText('INSTRUMENTAL BEAT...', 0, 0);
-    ctx.restore();
-    return;
-  }
-
-  const cueDuration = Math.max(0.5, cue.end - cue.start);
-  const localElapsed = Math.max(0, time - cue.start);
-  const tempoMult = computeTempoMultiplier(audio.bpm || 120);
-  const scaledElapsed = localElapsed * tempoMult;
-
-  const exitWindow = Math.min(0.28, cueDuration * 0.24);
-  const timeToEnd = Math.max(0, cue.end - time);
-  const exitProgress = timeToEnd < exitWindow ? clamp(1 - timeToEnd / exitWindow, 0, 1) : 0;
-  const exitEase = easeInQuart(exitProgress);
-
-  const rawWords = String(cue.text).trim().split(/\s+/).filter(Boolean);
-  const highlightNorm = normalizeHighlightToken(cue.highlight);
-  const isPoster = style === 'brutalist-poster';
-  const baseTextColor = isPoster ? '#0F172A' : '#FFFFFF';
-  const fontSize = Math.round((rawWords.length > 8 ? 50 : 62) * u);
-  const fontFamily = style === 'editorial-kinetic'
-    ? 'Georgia, "Times New Roman", serif'
-    : 'Inter, system-ui, -apple-system, sans-serif';
-  const fontWeight = isPoster || style === 'phonk-bass-drop' ? '900' : '800';
-  const fontStr = `${fontWeight} ${fontSize}px ${fontFamily}`;
+  const slideEase = easeOutExpo(clamp(outroProgress / 0.28, 0, 1));
+  const renderY = lerp(termY + termH + 40 * unitScale, termY, slideEase);
 
   ctx.save();
-  ctx.font = fontStr;
-  const maxLineW = Math.min(width - 130 * u, 880 * u);
-  const spaceW = ctx.measureText(' ').width * 1.15;
-  const wrappedLines = wrapWordsIntoLines(ctx, rawWords, maxLineW, fontStr, spaceW);
-  const lineHeight = fontSize * 1.32;
-  const blockH = wrappedLines.length * lineHeight;
-  const centerY = style === 'cyber-code' ? height * 0.56 : height * 0.5;
-  const startY = centerY - blockH * 0.5 + lineHeight * 0.5;
+  ctx.fillStyle = palette.terminalBg;
+  drawRoundedRect(ctx, frameX, renderY, frameW, termH, 12 * unitScale);
+  ctx.fill();
+  ctx.strokeStyle = palette.ideBorder;
+  ctx.lineWidth = 1.5 * unitScale;
+  ctx.stroke();
 
-  // Depth ghost echoes for 3d-fly mode
-  if (style === 'depth-3d-fly') {
-    for (let layer = 2; layer >= 1; layer -= 1) {
-      const drift = (layer * 18 + (audio.bass || 0) * 16) * u;
-      ctx.save();
-      ctx.globalAlpha = layer === 2 ? 0.14 : 0.24;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = fontStr;
-      ctx.fillStyle = accent;
-      wrappedLines.forEach((line, lIdx) => {
-        const lineStr = line.map((item) => item.word).join(' ');
-        ctx.fillText(lineStr, width * 0.5 + drift * 0.45, startY + lIdx * lineHeight + drift * 0.5);
-      });
-      ctx.restore();
+  // Terminal header strip
+  const hdrH = 34 * unitScale;
+  ctx.fillStyle = palette.terminalHeaderBg;
+  drawRoundedRect(ctx, frameX, renderY, frameW, hdrH, 12 * unitScale);
+  ctx.fill();
+
+  const fontSz = Math.round(18 * unitScale);
+  ctx.font = `700 ${Math.round(14 * unitScale)}px ${MONO_FONT_STACK}`;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = palette.gutterActive;
+  ctx.fillText('TERMINAL   •   OUTRO RUNTIME', frameX + 18 * unitScale, renderY + hdrH * 0.5);
+
+  const cmd = `$ ${outro.command || 'node heart.js'}`;
+  const errLine = `✖ ${outro.errorType || 'ReferenceError'}: ${outro.message || 'memory is not defined'}`;
+  const stack0 = outro.stackLines?.[0] || '  at memory (heart.js:12:4)';
+  const finalLine = `$ ${outro.finalComment || '// maybe'}`;
+
+  // Stagger terminal lines sequentially over outroProgress [0.15 .. 0.88]
+  const bodyX = frameX + 20 * unitScale;
+  let lineY = renderY + hdrH + 26 * unitScale;
+  const stepY = 28 * unitScale;
+
+  ctx.font = `600 ${fontSz}px ${MONO_FONT_STACK}`;
+
+  // 1. Typed shell command
+  const cmdPct = clamp((outroProgress - 0.14) / 0.2, 0, 1);
+  if (cmdPct > 0) {
+    const shownCmd = cmd.slice(0, Math.max(1, Math.floor(cmd.length * cmdPct)));
+    ctx.fillStyle = palette.terminalText;
+    ctx.fillText(shownCmd, bodyX, lineY);
+    if (cmdPct < 1) {
+      const cw = ctx.measureText(shownCmd).width;
+      ctx.fillStyle = palette.cursorColor;
+      ctx.fillRect(bodyX + cw + 4 * unitScale, lineY - fontSz * 0.5, 10 * unitScale, fontSz);
     }
   }
 
-  // Karaoke progress ratio across words in active cue
-  const cueProgress = clamp(localElapsed / cueDuration, 0, 1);
-  const totalWords = Math.max(1, rawWords.length);
+  // 2. Poetic error output
+  if (outroProgress >= 0.36) {
+    lineY += stepY;
+    ctx.fillStyle = palette.terminalError;
+    ctx.fillText(errLine, bodyX, lineY, frameW - 40 * unitScale);
+  }
 
-  // Bass camera impact shake for phonk
-  const shakeX = style === 'phonk-bass-drop'
-    ? Math.sin(time * 47) * (audio.beatImpulse || 0) * 10 * u
-    : 0;
-  const shakeY = style === 'phonk-bass-drop'
-    ? Math.cos(time * 53) * (audio.beatImpulse || 0) * 8 * u
-    : 0;
+  // 3. Stack frame line
+  if (outroProgress >= 0.44) {
+    lineY += stepY * 0.92;
+    ctx.fillStyle = palette.gutterText;
+    ctx.font = `500 ${Math.round(15 * unitScale)}px ${MONO_FONT_STACK}`;
+    ctx.fillText(stack0, bodyX + 12 * unitScale, lineY, frameW - 52 * unitScale);
+  }
 
-  ctx.translate(shakeX, shakeY);
+  // 4. Final lingering poetic shell comment
+  if (outroProgress >= 0.56) {
+    lineY += stepY * 1.15;
+    const commentPct = clamp((outroProgress - 0.56) / 0.24, 0, 1);
+    const shownFinal = finalLine.slice(0, Math.max(1, Math.floor(finalLine.length * commentPct)));
+    ctx.font = `600 ${fontSz}px ${MONO_FONT_STACK}`;
+    ctx.fillStyle = palette.tokens?.comment || palette.gutterText;
+    ctx.fillText(shownFinal, bodyX, lineY);
 
-  for (let lIdx = 0; lIdx < wrappedLines.length; lIdx += 1) {
-    const lineWords = wrappedLines[lIdx];
-    const lineTotalW = lineWords.reduce((sum, w) => sum + w.width, 0) + Math.max(0, lineWords.length - 1) * spaceW;
-    let cursorX = width * 0.5 - lineTotalW * 0.5;
-    const baseY = startY + lIdx * lineHeight;
-
-    for (let wIdx = 0; wIdx < lineWords.length; wIdx += 1) {
-      const item = lineWords[wIdx];
-      const staggerDelaySec = item.index * (0.058 / tempoMult);
-      const wordElapsed = Math.max(0, scaledElapsed - staggerDelaySec);
-      const spring = cue.anim === 'slam-impact'
-        ? easeOutBack(clamp(wordElapsed / 0.22, 0, 1), 1.45)
-        : springAt(wordElapsed, { stiffness: 190, damping: 15, mass: 1 });
-
-      const enterAlpha = easeOutExpo(clamp(wordElapsed / 0.18, 0, 1));
-      const wordAlpha = clamp(enterAlpha * (1 - exitEase), 0, 1);
-
-      const wordCenterX = cursorX + item.width * 0.5;
-      const offsetY = ((1 - spring) * 44 - exitEase * 24) * u;
-      const wordScale = cue.anim === 'slam-impact'
-        ? lerp(1.38, 1, clamp(spring, 0, 1.15))
-        : lerp(0.84, 1, clamp(spring, 0, 1.08));
-
-      const isHighlight = Boolean(highlightNorm) && normalizeHighlightToken(item.word) === highlightNorm;
-      const wordRatioEnd = (item.index + 1) / totalWords;
-      const karaokeLit = style === 'karaoke-glass' && cueProgress >= item.index / totalWords;
-
-      ctx.save();
-      ctx.globalAlpha = wordAlpha;
-      ctx.translate(wordCenterX, baseY + offsetY);
-      ctx.scale(wordScale, wordScale);
-
-      if (isHighlight) {
-        const pillPadX = 14 * u;
-        const pillPadY = 8 * u;
-        ctx.fillStyle = accent;
-        if (isPoster) {
-          ctx.fillRect(-item.width * 0.5 - pillPadX, -fontSize * 0.52 - pillPadY * 0.4, item.width + pillPadX * 2, fontSize + pillPadY * 0.8);
-          ctx.strokeStyle = '#000000';
-          ctx.lineWidth = 3.5 * u;
-          ctx.strokeRect(-item.width * 0.5 - pillPadX, -fontSize * 0.52 - pillPadY * 0.4, item.width + pillPadX * 2, fontSize + pillPadY * 0.8);
-        } else {
-          drawRoundedRect(ctx, -item.width * 0.5 - pillPadX, -fontSize * 0.52 - pillPadY * 0.4, item.width + pillPadX * 2, fontSize + pillPadY * 0.8, 12 * u);
-          ctx.fill();
-        }
-        ctx.fillStyle = '#090D16';
-      } else if (karaokeLit) {
-        ctx.fillStyle = cueProgress >= wordRatioEnd ? accent : '#FFFFFF';
-      } else {
-        ctx.fillStyle = style === 'karaoke-glass' ? 'rgba(255,255,255,0.45)' : baseTextColor;
-      }
-
-      if (style === 'phonk-bass-drop' && !isHighlight && (audio.beatImpulse || 0) > 0.35) {
-        ctx.save();
-        ctx.fillStyle = '#00F5D4';
-        ctx.globalAlpha = wordAlpha * 0.5;
-        ctx.fillText(item.word, -4 * u, 0);
-        ctx.fillStyle = '#FF2A85';
-        ctx.fillText(item.word, 4 * u, 0);
-        ctx.restore();
-      }
-
-      ctx.font = fontStr;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(item.word, 0, 0);
-      ctx.restore();
-
-      cursorX += item.width + spaceW;
+    if (commentPct >= 1 && Math.sin(timeSec * 5.5) > -0.15) {
+      const fw = ctx.measureText(shownFinal).width;
+      ctx.fillStyle = palette.cursorColor;
+      ctx.fillRect(bodyX + fw + 6 * unitScale, lineY - fontSz * 0.5, 10 * unitScale, fontSz);
     }
   }
 
   ctx.restore();
-}
-
-function drawHudAndGrainLayer(ctx, width, height, u, time, duration, style, accent, audio) {
-  const isLightPoster = style === 'brutalist-poster';
-  const hudTextColor = isLightPoster ? 'rgba(15, 23, 42, 0.8)' : 'rgba(248, 250, 252, 0.72)';
-
-  // Subtle spectrum equalizer bar strip near bottom
-  const barCount = 32;
-  const spec = audio.spectrum64 || [];
-  const totalBarW = Math.min(width - 120 * u, 760 * u);
-  const startX = (width - totalBarW) * 0.5;
-  const step = totalBarW / barCount;
-  const bottomY = height - 64 * u;
-
-  ctx.save();
-  for (let i = 0; i < barCount; i += 1) {
-    const val = spec[i * 2] ?? 0.2;
-    const h = (6 + val * 42) * u;
-    ctx.fillStyle = i % 2 === 0 ? accent : hudTextColor;
-    ctx.globalAlpha = 0.65;
-    drawRoundedRect(ctx, startX + i * step + 2 * u, bottomY - h, Math.max(3 * u, step - 4 * u), h, 3 * u);
-    ctx.fill();
-  }
-
-  // Timeline progress indicator
-  const pct = clamp(duration > 0 ? time / duration : 0, 0, 1);
-  ctx.globalAlpha = 0.25;
-  ctx.fillStyle = isLightPoster ? '#000000' : '#FFFFFF';
-  ctx.fillRect(60 * u, height - 38 * u, width - 120 * u, 5 * u);
-  ctx.globalAlpha = 0.95;
-  ctx.fillStyle = isLightPoster ? '#000000' : accent;
-  ctx.fillRect(60 * u, height - 38 * u, (width - 120 * u) * pct, 5 * u);
-
-  // Subtle telemetry header if not covered by anime HUD
-  if (style !== 'anime-sakura-hud') {
-    ctx.globalAlpha = 0.8;
-    ctx.font = `700 ${Math.round(18 * u)}px "JetBrains Mono", monospace`;
-    ctx.fillStyle = hudTextColor;
-    ctx.textAlign = 'left';
-    ctx.fillText(`KURO MOTION • ${Math.round(audio.bpm || 120)} BPM`, 60 * u, 52 * u);
-    ctx.textAlign = 'right';
-    ctx.fillText(`${formatSecToMMSS(time)} / ${formatSecToMMSS(duration)}`, width - 60 * u, 52 * u);
-  }
-  ctx.restore();
-
-  // Layer 5: cached procedural grain texture
-  const grain = getGrainPatternCanvas();
-  if (grain) {
-    ctx.save();
-    ctx.globalAlpha = isLightPoster ? 0.16 : 0.22;
-    const pattern = ctx.createPattern(grain, 'repeat');
-    if (pattern) {
-      ctx.fillStyle = pattern;
-      ctx.fillRect(0, 0, width, height);
-    }
-    ctx.restore();
-  }
 }
 
 function drawSandboxErrorBanner(ctx, width, height, u, message) {
   ctx.save();
-  ctx.fillStyle = '#0F172A';
+  ctx.fillStyle = '#050507';
   ctx.fillRect(0, 0, width, height);
 
-  const boxW = Math.min(width - 96 * u, 840 * u);
-  const boxH = 220 * u;
+  const boxW = Math.min(width - 96 * u, 820 * u);
+  const boxH = 180 * u;
   const bx = (width - boxW) * 0.5;
   const by = (height - boxH) * 0.5;
 
-  ctx.fillStyle = '#FEF2F2';
-  drawRoundedRect(ctx, bx, by, boxW, boxH, 16 * u);
+  ctx.fillStyle = '#140c0f';
+  drawRoundedRect(ctx, bx, by, boxW, boxH, 10 * u);
   ctx.fill();
-  ctx.strokeStyle = '#DC2626';
-  ctx.lineWidth = 4 * u;
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 2.5 * u;
   ctx.stroke();
 
-  ctx.fillStyle = '#991B1B';
-  ctx.font = `800 ${Math.round(28 * u)}px Inter, system-ui, sans-serif`;
+  ctx.fillStyle = '#f87171';
+  ctx.font = `700 ${Math.round(24 * u)}px ${MONO_FONT_STACK}`;
   ctx.textAlign = 'center';
-  ctx.fillText('Custom JS Runtime Error', width * 0.5, by + 56 * u);
+  ctx.fillText('Custom JS Runtime Error', width * 0.5, by + 54 * u);
 
-  ctx.font = `600 ${Math.round(20 * u)}px "JetBrains Mono", monospace`;
-  ctx.fillStyle = '#1E293B';
-  ctx.fillText(String(message || 'Periksa sintaks renderFrame()').slice(0, 90), width * 0.5, by + 124 * u, boxW - 48 * u);
+  ctx.font = `500 ${Math.round(18 * u)}px ${MONO_FONT_STACK}`;
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText(String(message || 'Periksa sintaks renderFrame()').slice(0, 82), width * 0.5, by + 110 * u, boxW - 44 * u);
   ctx.restore();
 }
 
 /**
- * Render a single deterministic frame onto any 2D canvas (Stage Preview or 1080p Exporter).
+ * Renders one frame of the Cinematic Code-as-Lyrics IDE Film cleanly with zero AI slop.
  */
 export function renderSceneFrame({
   ctx,
@@ -781,9 +251,9 @@ export function renderSceneFrame({
   height,
   time,
   duration,
-  cues,
-  preset = 'auto-mix',
-  accentColor = '#FFE500',
+  program = null,
+  cameraTimeline = null,
+  preset = 'oled-vscode-amber',
   audio,
   customRenderFn = null,
   onRuntimeError = null
@@ -796,16 +266,18 @@ export function renderSceneFrame({
   const scale = width / 1080;
   const u = Math.min(width, height) / 1080;
   const safeAudio = audio || {
-    bass: 0.25,
-    mid: 0.25,
+    bass: 0.2,
+    mid: 0.2,
     treble: 0.2,
     beatImpulse: 0,
     beat: false,
-    beatPhase: (time * 2) % 1,
+    beatPhase: 0,
     spectrum64: [],
-    bpm: 120,
+    bpm: 115,
     tempoMultiplier: 1
   };
+
+  const cam = sampleCameraAtTime(cameraTimeline, time, safeAudio);
 
   if (typeof customRenderFn === 'function') {
     try {
@@ -819,7 +291,7 @@ export function renderSceneFrame({
         time,
         duration,
         audio: safeAudio,
-        accentColor
+        camera: cam
       });
       ctx.restore();
       return;
@@ -834,13 +306,271 @@ export function renderSceneFrame({
     }
   }
 
-  const { activeCue, nextCue } = findActiveCueState(cues, time);
-  const resolvedStyle = resolveCuePreset(preset, activeCue);
-  const resolvedAccent = activeCue?.accentColor || accentColor || '#FFE500';
+  const themeKey = SKILL_PALETTES[preset] ? preset : (SKILL_PALETTES[program?.theme] ? program.theme : 'oled-vscode-amber');
+  const palette = SKILL_PALETTES[themeKey];
+  const lines = program?.lines || [];
 
-  drawBackgroundAndOrbs(ctx, width, height, u, time, resolvedStyle, resolvedAccent, safeAudio);
-  drawAmbientWorld(ctx, width, height, u, time, resolvedStyle, resolvedAccent, safeAudio);
-  drawMidgroundStage(ctx, width, height, u, time, resolvedStyle, resolvedAccent, activeCue, nextCue, safeAudio, duration);
-  drawKineticLyricHero(ctx, width, height, u, time, resolvedStyle, resolvedAccent, activeCue, safeAudio);
-  drawHudAndGrainLayer(ctx, width, height, u, time, duration, resolvedStyle, resolvedAccent, safeAudio);
+  // Layer 1: Ultra-clean OLED or editorial paper canvas background
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, width, height);
+
+  if (lines.length === 0) {
+    ctx.save();
+    ctx.font = `600 ${Math.round(28 * u)}px ${MONO_FONT_STACK}`;
+    ctx.fillStyle = palette.gutterActive;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('// Tambahkan lirik lagu untuk memulai film kode', width * 0.5, height * 0.5);
+    ctx.restore();
+    return;
+  }
+
+  // Determine active line index and active cursor coordinates at `time`
+  const tempoMult = safeAudio.tempoMultiplier || 1;
+  let activeLineIdx = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (time >= lines[i].start) {
+      activeLineIdx = i;
+    } else {
+      break;
+    }
+  }
+
+  // Ending fade-to-black only on final ~4% of outro
+  const masterFadeOut = cam.outroProgress > 0.92
+    ? clamp(1 - (cam.outroProgress - 0.92) / 0.08, 0, 1)
+    : 1;
+
+  // Virtual IDE Frame metrics inside zoom-out / camera world
+  const frameMarginX = 64 * u;
+  const frameMarginY = 72 * u;
+  const ideFrameW = width - frameMarginX * 2;
+  const hasTerminal = cam.outroProgress > 0.02;
+  const terminalH = 188 * u;
+  const idePanelH = height - frameMarginY * 2 - (hasTerminal ? terminalH * easeOutExpo(clamp(cam.outroProgress / 0.28, 0, 1)) + 16 * u : 0);
+
+  // Subtle IDE window shell appears gracefully as camera pulls back during Outro Zoom-Out
+  const ideChromeAlpha = clamp((1.22 - cam.camZoom) / 0.34, 0, 1);
+
+  ctx.save();
+  ctx.globalAlpha = masterFadeOut;
+
+  // Draw zoomed/tracked Code World relative to viewport center
+  ctx.save();
+  const focusScreenX = width * 0.5;
+  const focusScreenY = height * (hasTerminal ? 0.39 : 0.48);
+
+  ctx.translate(focusScreenX, focusScreenY);
+  ctx.scale(cam.camZoom, cam.camZoom);
+
+  // Subtle IDE Window Shell + Titlebar + Right Minimap visible inside pull-back
+  if (ideChromeAlpha > 0.02) {
+    const docBoxX = -CANONICAL_CODE_METRICS.typingFocusAnchorX * u + cam.camX * u * 0.25;
+    const docBoxY = -cam.camY * u - 140 * u;
+    const docBoxW = Math.max(880 * u, width * 0.92);
+    const docBoxH = Math.max(460 * u, lines.length * CANONICAL_CODE_METRICS.lineHeight * u + 160 * u);
+
+    ctx.save();
+    ctx.globalAlpha = ideChromeAlpha * masterFadeOut;
+    ctx.fillStyle = palette.idePanelBg;
+    drawRoundedRect(ctx, docBoxX, docBoxY, docBoxW, docBoxH, 14 * u);
+    ctx.fill();
+    ctx.strokeStyle = palette.ideBorder;
+    ctx.lineWidth = 2 * u;
+    ctx.stroke();
+
+    // Editor tab header
+    const tabH = 42 * u;
+    ctx.fillStyle = palette.titleBarBg;
+    drawRoundedRect(ctx, docBoxX, docBoxY, docBoxW, tabH, 14 * u);
+    ctx.fill();
+    ctx.font = `600 ${Math.round(16 * u)}px ${MONO_FONT_STACK}`;
+    ctx.fillStyle = palette.gutterActive;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(program?.fileName || 'heart.js', docBoxX + 24 * u, docBoxY + tabH * 0.5);
+
+    drawMinimap(
+      ctx,
+      docBoxX + docBoxW - 110 * u,
+      docBoxY + tabH + 8 * u,
+      96 * u,
+      docBoxH - tabH - 20 * u,
+      lines,
+      activeLineIdx,
+      palette,
+      u,
+      ideChromeAlpha
+    );
+    ctx.restore();
+  }
+
+  const fontSize = Math.round(CANONICAL_CODE_METRICS.fontSize * u);
+  const lineH = CANONICAL_CODE_METRICS.lineHeight * u;
+  const docLeftOffset = -CANONICAL_CODE_METRICS.typingFocusAnchorX * u + (CANONICAL_CODE_METRICS.originX - cam.camX) * u;
+
+  ctx.font = `600 ${fontSize}px ${MONO_FONT_STACK}`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+
+  let activeCol = 1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (time < line.start) continue;
+
+    const lineY = (i * lineH) - cam.camY * u;
+    // Skip lines completely outside scaled viewport
+    if (Math.abs(lineY) > height * 0.95) continue;
+
+    const progress = computeLineTypingProgress(line, time, tempoMult);
+    const isActiveLine = i === activeLineIdx && cam.outroProgress < 0.2;
+    if (isActiveLine) {
+      activeCol = progress.visibleChars + 1;
+    }
+
+    // Old-line depth fade (1.0 down toward 0.22) + extra vertical distance fade
+    const lineDist = Math.abs(i - activeLineIdx);
+    const baseOpacity = isActiveLine
+      ? 1.0
+      : Math.max(SKILL_CAMERA_CONFIG.fadeOldLineMinOpacity, 0.56 - lineDist * 0.11);
+
+    // Subtle active-line strip
+    if (isActiveLine) {
+      ctx.save();
+      ctx.fillStyle = palette.activeLineBg;
+      ctx.fillRect(docLeftOffset - 90 * u, lineY - lineH * 0.44, 1800 * u, lineH * 0.88);
+      ctx.restore();
+    }
+
+    // Line number gutter (with optional Git Diff +/- prefix for split-diff-cinema)
+    ctx.save();
+    ctx.font = `500 ${Math.round(20 * u)}px ${MONO_FONT_STACK}`;
+    ctx.fillStyle = isActiveLine ? palette.gutterActive : palette.gutterText;
+    ctx.globalAlpha = (isActiveLine ? 0.88 : 0.4) * masterFadeOut;
+    ctx.textAlign = 'right';
+    const numLabel = String(i + 1).padStart(2, '0');
+    ctx.fillText(numLabel, docLeftOffset - 26 * u, lineY);
+
+    if (palette.gitDiffMode) {
+      ctx.font = `700 ${Math.round(20 * u)}px ${MONO_FONT_STACK}`;
+      ctx.fillStyle = isActiveLine ? palette.tokens.diffAdd : palette.tokens.diffRemove;
+      ctx.globalAlpha = (isActiveLine ? 0.95 : 0.36) * masterFadeOut;
+      ctx.fillText(isActiveLine ? '+' : '-', docLeftOffset - 8 * u, lineY);
+    }
+    ctx.restore();
+
+    // Subtle indent guide line in Tokyo Midnight preset
+    if (themeKey === 'tokyo-midnight-ide' && i > 0) {
+      ctx.save();
+      ctx.strokeStyle = palette.ideBorder;
+      ctx.globalAlpha = 0.28 * masterFadeOut;
+      ctx.lineWidth = 1.2 * u;
+      ctx.beginPath();
+      ctx.moveTo(docLeftOffset + 12 * u, lineY - lineH * 0.5);
+      ctx.lineTo(docLeftOffset + 12 * u, lineY + lineH * 0.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Render syntax-highlighted tokens with 42ms per-char micro pop-in
+    ctx.save();
+    ctx.font = `600 ${fontSize}px ${MONO_FONT_STACK}`;
+    ctx.textAlign = 'left';
+    const endCursorX = drawSyntaxTokensWithPopIn(
+      ctx,
+      line,
+      progress.visibleChars,
+      progress.lastCharAgeSec,
+      docLeftOffset,
+      lineY,
+      palette,
+      u,
+      baseOpacity * masterFadeOut
+    );
+    ctx.restore();
+
+    if (isActiveLine) {
+      drawLocalizedCursor(
+        ctx,
+        endCursorX + 3 * u,
+        lineY,
+        fontSize,
+        palette,
+        u,
+        time,
+        progress.isTyping
+      );
+    }
+  }
+
+  ctx.restore(); // End Virtual Camera Transform
+
+  // Subtle CRT micro scanline overlay ONLY on crimson-terminal-noir (opacity 0.04)
+  if (palette.scanlines) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+    const stepPx = Math.max(3, Math.round(4 * u));
+    for (let y = 0; y < height; y += stepPx * 2) {
+      ctx.fillRect(0, y, width, 1);
+    }
+    ctx.restore();
+  }
+
+  // Top & Bottom Editorial Vignette Fade (clean edges into canvas background)
+  const vigH = height * 0.16;
+  const topVig = ctx.createLinearGradient(0, 0, 0, vigH);
+  topVig.addColorStop(0, hexToRgba(palette.bg, 0.96));
+  topVig.addColorStop(1, hexToRgba(palette.bg, 0));
+  ctx.fillStyle = topVig;
+  ctx.fillRect(0, 0, width, vigH);
+
+  const botVig = ctx.createLinearGradient(0, height - vigH, 0, height);
+  botVig.addColorStop(0, hexToRgba(palette.bg, 0));
+  botVig.addColorStop(1, hexToRgba(palette.bg, 0.96));
+  ctx.fillStyle = botVig;
+  ctx.fillRect(0, height - vigH, width, vigH);
+
+  // Integrated Terminal Outro sliding up cleanly at the end of song
+  if (hasTerminal && program?.terminalOutro) {
+    drawIntegratedTerminalOutro(
+      ctx,
+      frameMarginX,
+      frameMarginY + idePanelH + 12 * u,
+      ideFrameW,
+      terminalH,
+      program.terminalOutro,
+      cam.outroProgress,
+      palette,
+      u,
+      time
+    );
+  }
+
+  // Minimal 1px IDE micro status bar at bottom edge (clean typography, zero equalizer bars)
+  const statusH = 34 * u;
+  const statusY = height - statusH;
+  ctx.save();
+  ctx.fillStyle = hexToRgba(palette.statusBarBg, 0.92);
+  ctx.fillRect(0, statusY, width, statusH);
+  ctx.fillStyle = palette.ideBorder;
+  ctx.fillRect(0, statusY, width, 1);
+
+  ctx.font = `600 ${Math.round(14 * u)}px ${MONO_FONT_STACK}`;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = palette.statusBarText;
+  ctx.textAlign = 'left';
+  ctx.fillText(
+    `${program?.fileName || 'heart.js'}   Ln ${activeLineIdx + 1}, Col ${activeCol}`,
+    24 * u,
+    statusY + statusH * 0.5
+  );
+  ctx.textAlign = 'right';
+  ctx.fillText(
+    `UTF-8   ${String(program?.language || 'javascript').toUpperCase()}`,
+    width - 24 * u,
+    statusY + statusH * 0.5
+  );
+  ctx.restore();
+
+  ctx.restore(); // End masterFadeOut
 }

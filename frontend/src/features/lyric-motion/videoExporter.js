@@ -54,16 +54,16 @@ export function pickSupportedRecorderMimeType() {
 }
 
 /**
- * Render and record true native 1080p video on an isolated offscreen canvas synchronized
- * against the Web Audio clock so lyrics stay locked to the soundtrack from `startOffsetSec`.
+ * Renders and records true native 1080p video on an isolated offscreen canvas synchronized
+ * against the Web Audio clock from `startOffsetSec`.
  */
 export async function exportKineticVideo1080p({
   aspectRatio = '9:16',
-  durationSec = 10,
-  cues = [],
-  preset = 'auto-mix',
-  accentColor = '#FFE500',
-  bpm = 120,
+  durationSec = 14,
+  program = null,
+  cameraTimeline = null,
+  preset = 'oled-vscode-amber',
+  bpm = 115,
   audioBuffer = null,
   audioAnalysis = null,
   startOffsetSec = 0,
@@ -78,7 +78,7 @@ export async function exportKineticVideo1080p({
 
   const ratioSpec = ASPECT_RATIO_PRESETS[aspectRatio] || ASPECT_RATIO_PRESETS['9:16'];
   const { width, height } = ratioSpec;
-  const safeDuration = Math.max(1.5, Number(durationSec) || 10);
+  const safeDuration = Math.max(2, Number(durationSec) || 14);
 
   const offscreen = document.createElement('canvas');
   offscreen.width = width;
@@ -111,7 +111,6 @@ export async function exportKineticVideo1080p({
       audioDest = audioCtx.createMediaStreamDestination();
       sourceNode.connect(audioDest);
 
-      // Keep audio graph alive during recording without playing out loud twice unless needed
       silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
       sourceNode.connect(silentGain);
@@ -153,7 +152,7 @@ export async function exportKineticVideo1080p({
     try {
       sourceNode?.stop();
     } catch {
-      // Ignore already-stopped audio buffer source
+      // Ignore already stopped audio buffer source
     }
     combinedStream.getTracks().forEach((track) => {
       try {
@@ -166,7 +165,7 @@ export async function exportKineticVideo1080p({
       try {
         await audioCtx.close();
       } catch {
-        // Ignore AudioContext close errors
+        // Ignore AudioContext close error
       }
     }
   };
@@ -192,7 +191,7 @@ export async function exportKineticVideo1080p({
     recorder.onerror = async (ev) => {
       signal?.removeEventListener('abort', abortHandler);
       await cleanup();
-      reject(new Error(ev?.error?.message || 'MediaRecorder mengalami gangguan saat merekam frame 1080p.'));
+      reject(new Error(ev?.error?.message || 'MediaRecorder gagal saat merekam frame 1080p.'));
     };
 
     recorder.onstop = async () => {
@@ -206,7 +205,7 @@ export async function exportKineticVideo1080p({
       const finalType = recorder.mimeType || mimeType || 'video/webm';
       const blob = new Blob(chunks, { type: finalType });
       if (blob.size === 0) {
-        reject(new Error('File hasil render kosong (0 bytes). Coba ulangi render.'));
+        reject(new Error('File hasil render kosong (0 bytes). Silakan ulangi render.'));
         return;
       }
 
@@ -226,7 +225,6 @@ export async function exportKineticVideo1080p({
       });
     };
 
-    // Draw frame 0 first so the initial video buffer is crisp immediately
     const initialAudio = sampleAudioTelemetryAtTime(audioAnalysis, 0, bpm);
     renderSceneFrame({
       ctx,
@@ -234,9 +232,9 @@ export async function exportKineticVideo1080p({
       height,
       time: 0,
       duration: safeDuration,
-      cues,
+      program,
+      cameraTimeline,
       preset,
-      accentColor,
       audio: initialAudio,
       customRenderFn,
       onRuntimeError
@@ -268,9 +266,9 @@ export async function exportKineticVideo1080p({
         height,
         time: clampedTime,
         duration: safeDuration,
-        cues,
+        program,
+        cameraTimeline,
         preset,
-        accentColor,
         audio,
         customRenderFn,
         onRuntimeError
