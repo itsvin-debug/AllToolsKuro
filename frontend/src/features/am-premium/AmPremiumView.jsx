@@ -44,6 +44,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const [authMode, setAuthMode] = useState('API_KEY_ACTIVE');
   const [limitLoading, setLimitLoading] = useState(true);
   const [limitError, setLimitError] = useState('');
+  const [limitErrorMeta, setLimitErrorMeta] = useState(null);
   const [serverDeviceLocked, setServerDeviceLocked] = useState(false);
   const [serverUnlockAt, setServerUnlockAt] = useState(null);
   const [storedActivation, setStoredActivation] = useState(() => loadStoredAmActivation());
@@ -83,6 +84,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
     async ({ silent = false, fresh = false } = {}) => {
       if (!silent) setLimitLoading(true);
       setLimitError('');
+      setLimitErrorMeta(null);
       try {
         const res = await fetchAmLimitStatus(deviceId, { fresh });
         applyServerTimeOffset(res.serverNow);
@@ -97,6 +99,14 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         setStoredActivation(activeLocal);
       } catch (err) {
         setLimitError(err.message || 'Gagal memuat status kuota server.');
+        if (err.data?.code === 'MISSING_SERVER_ENV') {
+          setLimitErrorMeta({
+            code: 'MISSING_SERVER_ENV',
+            checkedVars: Array.isArray(err.data.checkedVars)
+              ? err.data.checkedVars
+              : ['JAKY_API_KEY', 'API_KEY_JAKY', 'JAKY_KEY']
+          });
+        }
       } finally {
         if (!silent) setLimitLoading(false);
       }
@@ -198,10 +208,12 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const linkHasValue = cleanedLink.length > 0;
   const isMagicLinkValid = linkValidation.valid;
   const isGlobalQuotaEmpty = Boolean(limitData) && quotaSummary.remaining <= 0;
+  const isMissingServerEnv = limitErrorMeta?.code === 'MISSING_SERVER_ENV';
   const anyActionBusy = isSending || isVerifying || isGeneratingBulk;
 
   const canSubmitSend =
     !limitLoading &&
+    !isMissingServerEnv &&
     isGmailValid &&
     !isGlobalQuotaEmpty &&
     !quotaSummary.isDeviceLocked &&
@@ -210,6 +222,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
 
   const canSubmitVerify =
     !limitLoading &&
+    !isMissingServerEnv &&
     isGmailValid &&
     isMagicLinkValid &&
     !isGlobalQuotaEmpty &&
@@ -218,6 +231,7 @@ export default function AmPremiumView({ onBack, onShowToast }) {
 
   const canSubmitBulk =
     !limitLoading &&
+    !isMissingServerEnv &&
     !isGlobalQuotaEmpty &&
     !quotaSummary.isDeviceLocked &&
     !anyActionBusy;
@@ -449,20 +463,14 @@ export default function AmPremiumView({ onBack, onShowToast }) {
   const activeUserData = storedActivation?.userData || null;
 
   const authModeBadge = useMemo(() => {
-    if (authMode === 'DIRECT_ENDPOINT_FALLBACK') {
+    if (authMode === 'QUERY_KEY_FALLBACK') {
       return {
-        label: 'Mode Fallback Endpoint Aktif',
+        label: 'Mode Query Key Fallback Aktif',
         cls: 'bg-amber-200 text-black'
       };
     }
-    if (authMode === 'DIRECT_ENDPOINT_READY') {
-      return {
-        label: 'Mode Fallback Endpoint Siap',
-        cls: 'bg-amber-100 text-black'
-      };
-    }
     return {
-      label: 'Jalur API Utama Aktif',
+      label: 'Jalur Dual Auth Aktif',
       cls: 'bg-emerald-200 text-black'
     };
   }, [authMode]);
@@ -525,18 +533,37 @@ export default function AmPremiumView({ onBack, onShowToast }) {
         )}
 
         {!limitLoading && limitError && !limitData && (
-          <div className="p-3.5 rounded-lg border-2 border-black bg-red-50 text-red-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold min-w-0">
-              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-              <span className="break-words">{limitError}</span>
+          <div
+            role="alert"
+            className={`p-3.5 rounded-lg border-2 border-black flex flex-col gap-3 ${
+              limitErrorMeta?.code === 'MISSING_SERVER_ENV'
+                ? 'bg-amber-50 text-amber-950'
+                : 'bg-red-50 text-red-950'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs sm:text-sm font-semibold min-w-0">
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    limitErrorMeta?.code === 'MISSING_SERVER_ENV' ? 'text-amber-900' : 'text-red-700'
+                  }`}
+                />
+                <span className="break-words">{limitError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadQuotaAndLockStatus({ fresh: true })}
+                className="min-h-[44px] px-4 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shrink-0 shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+              >
+                Coba Muat Ulang
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => loadQuotaAndLockStatus({ fresh: true })}
-              className="min-h-[44px] px-4 py-2 rounded-lg border-2 border-black bg-white hover:bg-neutral-100 text-black font-bold text-xs cursor-pointer shrink-0 shadow-[2px_2px_0px_#000000] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
-            >
-              Coba Muat Ulang
-            </button>
+            {limitErrorMeta?.code === 'MISSING_SERVER_ENV' && (
+              <div className="rounded-md border border-black/30 bg-white px-3 py-2 text-[11px] font-mono text-black break-words">
+                <span className="font-black">Status Env ({limitErrorMeta.code}):</span>{' '}
+                Variabel diperiksa: {limitErrorMeta.checkedVars.join(', ')}. Pastikan salah satu terisi pada Environment Variables Vercel (Production) dan backend lokal, lalu lakukan Redeploy.
+              </div>
+            )}
           </div>
         )}
 

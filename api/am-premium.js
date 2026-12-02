@@ -37,7 +37,12 @@ export function resolveCleanJakyKey(overrideRawEnvKey = undefined) {
   const rawEnv =
     overrideRawEnvKey !== undefined
       ? String(overrideRawEnvKey || '')
-      : String(process.env.JAKY_API_KEY || '');
+      : String(
+          process.env.JAKY_API_KEY ||
+          process.env.API_KEY_JAKY ||
+          process.env.JAKY_KEY ||
+          ''
+        );
   const rawTrimmed = rawEnv.trim();
 
   const apiKey = rawEnv
@@ -77,12 +82,11 @@ export function getJakyJakartaResetWindow(nowMs = Date.now()) {
 function ensureQuotaCycle(nowMs = Date.now()) {
   const win = getJakyJakartaResetWindow(nowMs);
   if (dailyQuotaTracker.cycleKey !== win.cycleKey) {
-    const keyInfo = resolveCleanJakyKey();
     dailyQuotaTracker = {
       cycleKey: win.cycleKey,
       usedToday: 0,
       remainingOverride: null,
-      authMode: keyInfo.ok ? 'API_KEY_ACTIVE' : 'DIRECT_ENDPOINT_READY'
+      authMode: 'API_KEY_ACTIVE'
     };
   }
   return win;
@@ -259,17 +263,24 @@ export function redactSecret(text, secretCtx = '') {
   let clean = String(text || '').trim();
   if (!clean) return '';
   const candidates = Array.isArray(secretCtx) ? secretCtx : [secretCtx];
+  const variants = [];
   for (const rawCandidate of candidates) {
     const val = String(rawCandidate || '');
-    if (val && val.length >= 4 && clean.includes(val)) {
-      clean = clean.split(val).join('[REDACTED]');
-    }
+    if (!val) continue;
+    variants.push(val);
     const trimmed = val.trim();
-    if (trimmed && trimmed.length >= 4 && clean.includes(trimmed)) {
-      clean = clean.split(trimmed).join('[REDACTED]');
+    if (trimmed) variants.push(trimmed);
+    try {
+      const encoded = encodeURIComponent(trimmed || val);
+      if (encoded) variants.push(encoded);
+    } catch {}
+  }
+  for (const item of [...new Set(variants)]) {
+    if (item && item.length >= 4 && clean.includes(item)) {
+      clean = clean.split(item).join('[REDACTED]');
     }
   }
-  return clean;
+  return clean.replace(/([?&]apikey=)[^&\s"']+/gi, '$1[REDACTED]');
 }
 
 async function parseJsonRequestBody(req) {
@@ -398,47 +409,36 @@ function extractJakyMessage(upstream, redactSecrets) {
   return redactSecret(compact.slice(0, 220), redactSecrets);
 }
 
-function shouldTriggerKeyFallback(resObj, redactSecrets) {
-  if (!resObj) return true;
-  if ([401, 402, 403, 429].includes(Number(resObj.status))) {
-    return true;
-  }
-  if (!resObj.ok || !isJakyPositive(resObj.data)) {
-    const combined = [
-      resObj.data?.msg,
-      resObj.data?.message,
-      resObj.data?.error,
-      resObj.rawText
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const sanitized = redactSecret(combined, redactSecrets);
-    return /invalid\s+key|invalid\s+or\s+inactive\s+api\s+key|unauthorized|forbidden|limit|quota|expired|missing\s+key|api\s+key\s+is\s+missing/i.test(
-      sanitized
-    );
-  }
-  return false;
+function buildJakyEndpointUrl(endpointPath, apiKey) {
+  return `${JAKY_BASE_URL}${endpointPath}?apikey=${encodeURIComponent(apiKey)}`;
 }
 
-async function executeJakyPost(endpointPath, payload, { useKey = false, apiKey = '', redactSecrets = [] } = {}) {
-  const headers = useKey && apiKey
-    ? {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'x-jaky-key': apiKey,
-        'User-Agent': BROWSER_USER_AGENT
-      }
-    : {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Origin': 'https://api.jaky.dev',
-        'Referer': 'https://api.jaky.dev/playground',
-        'User-Agent': BROWSER_USER_AGENT
-      };
+function shouldRetryQueryOnly(resObj, redactSecrets) {
+  if (!resObj) return false;
+  if (Number(resObj.status) === 401 || Number(resObj.status) === 403) {
+    return true;
+  }
+  const msg = redactSecret(
+    [resObj.data?.msg, resObj.data?.message, resObj.data?.error, resObj.rawText]
+      .filter(Boolean)
+      .join(' '),
+    redactSecrets
+  );
+  return /api\s+key\s+is\s+missing|missing\s+api\s+key/i.test(msg);
+}
+
+async function executeJakyPost(endpointPath, payload, { includeHeader = true, apiKey = '', redactSecrets = [] } = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json',
+    'User-Agent': BROWSER_USER_AGENT,
+    ...(includeHeader && apiKey ? { 'x-jaky-key': apiKey } : {})
+  };
+  const targetUrl = buildJakyEndpointUrl(endpointPath, apiKey);
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetch(`${JAKY_BASE_URL}${endpointPath}`, {
+      const response = await fetch(targetUrl, {
         method: 'POST',
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         headers,
@@ -487,92 +487,65 @@ async function executeJakyPost(endpointPath, payload, { useKey = false, apiKey =
         await new Promise((resolve) => setTimeout(resolve, UPSTREAM_RETRY_DELAY_MS));
         continue;
       }
-      throw err;
+      const safeErr = new Error(redactSecret(err?.message || 'Network error', redactSecrets));
+      safeErr.code = err?.code || err?.cause?.code;
+      throw safeErr;
     }
   }
 }
 
-export async function callJakyWithAutoFallback(endpointPath, payload, overrideKeyInfo = undefined) {
+export async function callJakyEndpoint(endpointPath, payload, overrideKeyInfo = undefined) {
   const keyInfo = overrideKeyInfo || resolveCleanJakyKey();
+  if (!keyInfo.ok) {
+    const err = new Error(
+      'Server belum memiliki Environment Variable JAKY_API_KEY. Tambahkan JAKY_API_KEY di Vercel Settings -> Environment Variables lalu lakukan Redeploy.'
+    );
+    err.statusCode = 503;
+    err.code = 'MISSING_SERVER_ENV';
+    throw err;
+  }
+
   const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
 
-  let stage1Result = null;
-  let stage1Error = null;
+  // Attempt 1: Dual auth via query ?apikey= and x-jaky-key header.
+  const attempt1 = await executeJakyPost(endpointPath, payload, {
+    includeHeader: true,
+    apiKey: keyInfo.apiKey,
+    redactSecrets
+  });
 
-  // Stage 1: Authenticated call when JAKY_API_KEY is available.
-  if (keyInfo.ok) {
-    try {
-      stage1Result = await executeJakyPost(endpointPath, payload, {
-        useKey: true,
-        apiKey: keyInfo.apiKey,
-        redactSecrets
-      });
-
-      if (stage1Result.ok && isJakyPositive(stage1Result.data)) {
-        return {
-          ...stage1Result,
-          authMode: 'API_KEY_ACTIVE',
-          usedFallback: false,
-          redactSecrets
-        };
-      }
-
-      if (!shouldTriggerKeyFallback(stage1Result, redactSecrets)) {
-        return {
-          ...stage1Result,
-          authMode: 'API_KEY_ACTIVE',
-          usedFallback: false,
-          redactSecrets
-        };
-      }
-
-      console.warn(`[AM-PREMIUM] Key auth gagal (${stage1Result.status}) di ${endpointPath}, beralih ke fallback endpoint langsung.`);
-    } catch (err) {
-      stage1Error = err;
-      console.warn(`[AM-PREMIUM] Key auth network error di ${endpointPath}, mencoba fallback endpoint langsung.`);
-    }
-  } else {
-    console.warn(`[AM-PREMIUM] JAKY_API_KEY kosong, menggunakan jalur endpoint langsung tanpa key.`);
-  }
-
-  // Stage 2: Direct keyless endpoint fallback so API key/quota failure never stalls requests.
-  try {
-    const stage2Result = await executeJakyPost(endpointPath, payload, {
-      useKey: false,
-      redactSecrets
-    });
-
-    if (stage2Result.ok && isJakyPositive(stage2Result.data)) {
-      return {
-        ...stage2Result,
-        authMode: 'DIRECT_ENDPOINT_FALLBACK',
-        usedFallback: true,
-        redactSecrets
-      };
-    }
-
-    const bestResult =
-      stage1Result?.status === 429 && stage2Result.status === 401
-        ? stage1Result
-        : stage2Result;
-
+  if (attempt1.ok && isJakyPositive(attempt1.data)) {
     return {
-      ...bestResult,
-      authMode: 'DIRECT_ENDPOINT_FALLBACK',
-      usedFallback: true,
+      ...attempt1,
+      authMode: 'API_KEY_ACTIVE',
+      usedFallback: false,
       redactSecrets
     };
-  } catch (err) {
-    if (stage1Result) {
-      return {
-        ...stage1Result,
-        authMode: 'API_KEY_ACTIVE',
-        usedFallback: false,
-        redactSecrets
-      };
-    }
-    throw err || stage1Error;
   }
+
+  if (!shouldRetryQueryOnly(attempt1, redactSecrets)) {
+    return {
+      ...attempt1,
+      authMode: 'API_KEY_ACTIVE',
+      usedFallback: false,
+      redactSecrets
+    };
+  }
+
+  // Attempt 2: Retry once using query ?apikey= only when a proxy rejects or strips custom x-jaky-key.
+  console.warn(`[AM-PREMIUM] Dual auth ditolak (${attempt1.status}) di ${endpointPath}, mencoba ulang via query ?apikey= saja.`);
+  const attempt2 = await executeJakyPost(endpointPath, payload, {
+    includeHeader: false,
+    apiKey: keyInfo.apiKey,
+    redactSecrets
+  });
+
+  return {
+    ...attempt2,
+    authMode: 'QUERY_KEY_FALLBACK',
+    usedFallback: true,
+    redactSecrets
+  };
 }
 
 function buildFriendlyJakyError(upstream, fallbackContextMsg) {
@@ -592,8 +565,10 @@ function buildFriendlyJakyError(upstream, fallbackContextMsg) {
     httpStatus = 429;
     message = 'Kuota permintaan harian (100 limit) telah habis. Layanan otomatis terbuka kembali pada 00:00 WIB.';
   } else if (status === 401 || status === 403 || /api key is missing|invalid or inactive api key/i.test(lower)) {
-    code = 'KEY_AND_FALLBACK_REJECTED';
-    message = rawMsg || 'Autentikasi API dan fallback endpoint langsung belum diizinkan oleh server.';
+    code = 'INVALID_JAKY_API_KEY';
+    message = rawMsg
+      ? `${rawMsg} Periksa Environment Variable JAKY_API_KEY di Vercel / server.`
+      : 'Autentikasi API Jaky.dev ditolak. Periksa Environment Variable JAKY_API_KEY di Vercel / server.';
   } else if (status >= 500) {
     code = 'JAKY_SERVER_BUSY';
     message = rawMsg || 'Server aktivasi sedang sibuk sementara. Silakan coba beberapa saat lagi.';
@@ -717,6 +692,16 @@ export default async function handler(req, res) {
   const action = getActionName(req, parsedBody);
   const nowMs = Date.now();
   const keyInfo = resolveCleanJakyKey();
+  if (!keyInfo.ok) {
+    console.error('[AM-PREMIUM] Environment variable JAKY_API_KEY belum terbaca di server.');
+    return res.status(503).json({
+      success: false,
+      code: 'MISSING_SERVER_ENV',
+      checkedVars: ['JAKY_API_KEY', 'API_KEY_JAKY', 'JAKY_KEY'],
+      message: 'Server belum memiliki Environment Variable JAKY_API_KEY. Tambahkan JAKY_API_KEY di Vercel Settings -> Environment Variables lalu lakukan Redeploy.'
+    });
+  }
+
   const redactSecrets = [keyInfo.apiKey, keyInfo.rawTrimmed].filter(Boolean);
   const identity = resolveDeviceIdentity(req, parsedBody);
 
@@ -727,11 +712,9 @@ export default async function handler(req, res) {
     const lockState = getDeviceLockStatus(identity, nowMs);
     const limitSnapshot = buildPublicLimitSnapshot(nowMs, 1);
     const activeAuthMode =
-      dailyQuotaTracker.authMode === 'DIRECT_ENDPOINT_FALLBACK'
-        ? 'DIRECT_ENDPOINT_FALLBACK'
-        : keyInfo.ok
-          ? 'API_KEY_ACTIVE'
-          : 'DIRECT_ENDPOINT_READY';
+      dailyQuotaTracker.authMode === 'QUERY_KEY_FALLBACK'
+        ? 'QUERY_KEY_FALLBACK'
+        : 'API_KEY_ACTIVE';
 
     return res.status(200).json({
       success: true,
@@ -779,7 +762,7 @@ export default async function handler(req, res) {
 
     try {
       sendCooldownMap.set(identity.compositeKey, nowMs);
-      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/send', {
+      const upstream = await callJakyEndpoint('/v1/alight-motion/send', {
         email: cleanEmail
       });
 
@@ -852,7 +835,7 @@ export default async function handler(req, res) {
     }
 
     try {
-      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/verify', {
+      const upstream = await callJakyEndpoint('/v1/alight-motion/verify', {
         email: cleanEmail,
         link: cleanLink
       });
@@ -919,7 +902,7 @@ export default async function handler(req, res) {
     }
 
     try {
-      const upstream = await callJakyWithAutoFallback('/v1/alight-motion/bulk', {
+      const upstream = await callJakyEndpoint('/v1/alight-motion/bulk', {
         count: 1
       });
 
