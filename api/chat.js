@@ -44,22 +44,37 @@ function sanitizeEnvSecret(val) {
   return String(val).replace(/[\s\r\n\u200B-\u200D\uFEFF"'`]/g, '').trim();
 }
 
-function resolveGroqKey() {
-  const key = sanitizeEnvSecret(process.env.GROQ_API_KEY);
-  return key.length > 10 ? key : '';
+/**
+ * Splits comma-separated API keys safely, removing whitespace, quotes, and invisible chars.
+ */
+export function parseKeyPool(...rawEnvValues) {
+  const keys = [];
+  const seen = new Set();
+  for (const raw of rawEnvValues) {
+    if (!raw) continue;
+    const parts = String(raw).split(',');
+    for (const part of parts) {
+      const clean = sanitizeEnvSecret(part);
+      if (clean.length > 10 && !seen.has(clean)) {
+        seen.add(clean);
+        keys.push(clean);
+      }
+    }
+  }
+  return keys;
 }
 
-function resolveCleanGeminiKey() {
-  const candidates = [
+function resolveGroqKeys() {
+  return parseKeyPool(process.env.GROQ_API_KEYS, process.env.GROQ_API_KEY);
+}
+
+function resolveCleanGeminiKeys() {
+  return parseKeyPool(
+    process.env.GEMINI_API_KEYS,
     process.env.GEMINI_API_KEY,
     process.env.GOOGLE_API_KEY,
     process.env.AI_GEMINIKURO_KEY
-  ];
-  for (const val of candidates) {
-    const clean = sanitizeEnvSecret(val);
-    if (clean.length > 10) return clean;
-  }
-  return '';
+  );
 }
 
 function redactSecrets(text, extraSecrets = []) {
@@ -359,23 +374,30 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
     });
   }
 
-  const groqKey = resolveGroqKey();
-  const geminiKey = resolveCleanGeminiKey();
+  const groqKeys = resolveGroqKeys();
+  const geminiKeys = resolveCleanGeminiKeys();
   const providerErrors = [];
 
-  if (!groqKey && !geminiKey) {
-    return res.status(503).json({
+  if (groqKeys.length === 0 && geminiKeys.length === 0) {
+    return res.status(200).json({
       ok: false,
       success: false,
-      code: 'AI_KEY_MISSING',
-      message: 'Server belum memiliki API Key transkripsi suara (GROQ_API_KEY atau GEMINI_API_KEY / AI_GEMINIKURO_KEY di Vercel Environment Variables).',
-      providerErrors: ['GROQ_API_KEY tidak terpasang', 'GEMINI_API_KEY / AI_GEMINIKURO_KEY tidak terpasang']
+      code: 'SERVER_QUOTA_OR_KEY_UNAVAILABLE',
+      shouldUseLocalWhisper: true,
+      message: 'API key cloud server belum diatur. Otomatis beralih ke Local Browser Whisper AI (Unlimited).',
+      providerErrors: ['Tidak ada GROQ_API_KEY / GEMINI_API_KEY di env server']
     });
   }
 
-  // Engine A: Priority Groq Whisper Large v3
-  if (groqKey) {
-    const groqRes = await runGroqWhisperEngine({ audioBase64, mimeType, durationSec, languageHint, groqKey });
+  // Engine A: Multi-key rotation over Groq Whisper pool
+  for (let kIdx = 0; kIdx < groqKeys.length; kIdx += 1) {
+    const groqRes = await runGroqWhisperEngine({
+      audioBase64,
+      mimeType,
+      durationSec,
+      languageHint,
+      groqKey: groqKeys[kIdx]
+    });
     providerErrors.push(...(groqRes.errors || []));
     if (groqRes.ok) {
       return res.status(200).json({
@@ -390,13 +412,17 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
         lines: groqRes.lines
       });
     }
-  } else {
-    providerErrors.push('GROQ_API_KEY tidak terpasang (langsung coba Engine B)');
   }
 
-  // Engine B: Fallback Gemini Multimodal Audio
-  if (geminiKey) {
-    const gemRes = await runGeminiAudioEngine({ audioBase64, mimeType, durationSec, languageHint, geminiKey });
+  // Engine B: Multi-key rotation over Gemini Audio pool
+  for (let kIdx = 0; kIdx < geminiKeys.length; kIdx += 1) {
+    const gemRes = await runGeminiAudioEngine({
+      audioBase64,
+      mimeType,
+      durationSec,
+      languageHint,
+      geminiKey: geminiKeys[kIdx]
+    });
     providerErrors.push(...(gemRes.errors || []));
     if (gemRes.ok) {
       return res.status(200).json({
@@ -413,11 +439,12 @@ async function handleTranscribeLyricAudioAction(rawBody, res) {
     }
   }
 
-  return res.status(502).json({
+  return res.status(200).json({
     ok: false,
     success: false,
-    code: 'TRANSCRIPTION_UPSTREAM_FAILED',
-    message: 'Semua mesin transkripsi suara gagal memproses audio ini.',
+    code: 'SERVER_QUOTA_OR_KEY_UNAVAILABLE',
+    shouldUseLocalWhisper: true,
+    message: 'Mesin cloud mencapai batas/gagal merespons. Otomatis beralih ke Local Whisper AI.',
     providerErrors
   });
 }
@@ -429,7 +456,8 @@ async function handleVerifyAudioLyricsAction(rawBody, res) {
     : 'audio/wav';
   const expectedLyrics = typeof rawBody.lyricsText === 'string' ? rawBody.lyricsText.trim().slice(0, 1200) : '';
 
-  const geminiKey = resolveCleanGeminiKey();
+  const geminiKeys = resolveCleanGeminiKeys();
+  const geminiKey = geminiKeys[0] || '';
   if (!geminiKey || !audioBase64) {
     return res.status(200).json({
       ok: false,

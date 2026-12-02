@@ -63,8 +63,9 @@ import {
   parseEditReferenceText
 } from './textDirectionEngine.js';
 import { analyzeReferenceVideoFile } from './videoRefAnalyzer.js';
-import { verifySoundMatchesLyrics } from './audioLyricVerifier.js';
-import { autoDetectLyricsFromAudio } from './audioAutoTranscribe.js';
+import { verifySoundMatchesLyrics, extractAudioMetadata } from './audioLyricVerifier.js';
+import { autoDetectLyricsFromAudio, formatTranscribedLinesToLrc } from './audioAutoTranscribe.js';
+import { searchSyncedLyricsLrcLib } from './lrclibLookup.js';
 import { bakeCameraTrajectory } from './cameraRig.js';
 import { CINEMA_CODE_STYLES, renderSceneFrame } from './sceneRenderers.js';
 import { ASPECT_RATIO_PRESETS, exportKineticVideo1080p } from './videoExporter.js';
@@ -98,6 +99,30 @@ const OUTRO_STYLE_OPTIONS = [
   { id: 'silent-fade', label: 'Silent Fade Out' }
 ];
 
+const SOUND_ENGINE_OPTIONS = [
+  {
+    id: 'local-fast',
+    label: 'Cepat & Ringan (Whisper Tiny ~40MB)',
+    desc: 'Unduh 1x lalu tersimpan permanen di browser. Cocok untuk semua HP.',
+    engineMode: 'unlimited-local',
+    modelQuality: 'fast'
+  },
+  {
+    id: 'local-accurate',
+    label: 'Akurasi Musik Tinggi (Whisper Base ~75MB)',
+    desc: 'Lebih tajam menangkap vokal lagu dengan instrumen keras.',
+    engineMode: 'unlimited-local',
+    modelQuality: 'accurate'
+  },
+  {
+    id: 'auto-hybrid',
+    label: 'Auto Hybrid (Cloud -> Lokal Unlimited)',
+    desc: 'Coba server cepat dulu; jika tanpa key/limit langsung otomatis pakai AI lokal.',
+    engineMode: 'auto-hybrid',
+    modelQuality: 'fast'
+  }
+];
+
 export function LyricMotionView({ onBack, onShowToast }) {
   // Strictly isolated state across all 3 modes (ZERO shared dummy lyrics leaking into Sound-Only!)
   const [inputMode, setInputMode] = useState('lyrics'); // 'lyrics' | 'sound-only' | 'code'
@@ -108,9 +133,12 @@ export function LyricMotionView({ onBack, onShowToast }) {
   // Mode 1 isolated state
   const [manualLyricsText, setManualLyricsText] = useState(SAMPLE_LYRICS_PRESET);
 
-  // Mode 2 isolated state (Sound Saja - Auto-Lirik AI)
+  // Mode 2 isolated state (Sound Saja - Unlimited Local Whisper / Hybrid)
   const [autoLanguageHint, setAutoLanguageHint] = useState('auto');
   const [autoMaxClipSec, setAutoMaxClipSec] = useState(28);
+  const [soundEngineChoice, setSoundEngineChoice] = useState('local-fast');
+  const [lrclibQueryTitle, setLrclibQueryTitle] = useState('');
+  const [lrclibSearching, setLrclibSearching] = useState(false);
   const [detectedLyricsLines, setDetectedLyricsLines] = useState([]);
   const [detectedLrcText, setDetectedLrcText] = useState('');
   const [transcribeStatus, setTranscribeStatus] = useState('idle'); // 'idle' | 'loading' | 'success' | 'no_vocals' | 'error'
@@ -287,8 +315,16 @@ export function LyricMotionView({ onBack, onShowToast }) {
     return () => { cancelled = true; };
   }, [inputMode, audioRawBytes, audioFileName, audioBuffer, songTitle, manualLyricsText, startOffsetSec, effectiveBpm]);
 
-  // Run dual-engine transcription safely with AbortController & Request ID guard
-  const triggerSoundOnlyTranscription = useCallback(async (targetBuffer, targetOffset, targetMaxSec, targetLangHint, targetFileName) => {
+  // Run 3-Tier Unlimited transcription safely with AbortController & Request ID guard
+  const triggerSoundOnlyTranscription = useCallback(async (
+    targetBuffer,
+    targetOffset,
+    targetMaxSec,
+    targetLangHint,
+    targetFileName,
+    overrideRawBytes = null,
+    overrideChoice = null
+  ) => {
     const buf = targetBuffer || audioBuffer;
     if (!buf) {
       notify('Unggah file audio lagu dulu untuk mendeteksi lirik otomatis.', 'error');
@@ -300,10 +336,13 @@ export function LyricMotionView({ onBack, onShowToast }) {
     transcribeAbortRef.current = controller;
     const reqId = ++transcribeReqIdRef.current;
 
+    const activeOpt = SOUND_ENGINE_OPTIONS.find((o) => o.id === (overrideChoice || soundEngineChoice)) || SOUND_ENGINE_OPTIONS[0];
+    const meta = extractAudioMetadata(overrideRawBytes || audioRawBytes, targetFileName || audioFileName);
+
     setIsPlaying(false);
     setTranscribeStatus('loading');
-    setTranscribeProgress(5);
-    setTranscribeStageText('Menyiapkan audio 16kHz...');
+    setTranscribeProgress(4);
+    setTranscribeStageText('Memisahkan frekuensi vokal & menghitung BPM...');
     setDetectedLyricsLines([]);
     setDetectedLrcText('');
 
@@ -313,6 +352,10 @@ export function LyricMotionView({ onBack, onShowToast }) {
         startOffsetSec: targetOffset,
         targetWindowSec: targetMaxSec,
         languageHint: targetLangHint,
+        engineMode: activeOpt.engineMode,
+        modelQuality: activeOpt.modelQuality,
+        trackTitle: lrclibQueryTitle.trim() || meta.embeddedTitle || '',
+        trackArtist: meta.embeddedArtist || '',
         endpoint: '/api/chat',
         signal: controller.signal,
         onProgress: (pct, msg) => {
@@ -376,7 +419,51 @@ export function LyricMotionView({ onBack, onShowToast }) {
       });
       notify(err?.message || 'Gagal menghubungi layanan transkripsi AI.', 'error');
     }
-  }, [audioBuffer, notify, soundOnlyWindowSec]);
+  }, [audioBuffer, notify, soundOnlyWindowSec, soundEngineChoice, audioRawBytes, audioFileName, lrclibQueryTitle]);
+
+  const handleManualLrclibLookup = async () => {
+    const query = lrclibQueryTitle.trim();
+    if (!query) {
+      notify('Ketik judul lagu (dan artis opsional) untuk mencari lirik di LRCLIB.', 'error');
+      return;
+    }
+    setLrclibSearching(true);
+    try {
+      const hit = await searchSyncedLyricsLrcLib({
+        title: query,
+        audioDurationSec: audioBuffer ? audioBuffer.duration : 0
+      });
+      if (!hit.found) {
+        notify(hit.reason || 'Lirik tersinkron tidak ditemukan / selisih durasi > 12s.', 'error');
+        return;
+      }
+      const maxWin = audioBuffer ? soundOnlyWindowSec : hit.durationSec;
+      const clipped = hit.lines
+        .filter((l) => l.start < maxWin)
+        .map((l) => ({ ...l, end: Math.min(maxWin, l.end), source: 'auto-transcribed' }));
+      if (clipped.length === 0) {
+        notify('Baris LRCLIB berada di luar segmen waktu audio ini.', 'error');
+        return;
+      }
+      setDetectedLyricsLines(clipped);
+      setDetectedLrcText(formatTranscribedLinesToLrc(clipped));
+      setTranscribeStatus('success');
+      setTranscribeProgress(100);
+      setTranscribeMeta({
+        provider: 'lrclib-synced',
+        detectedLanguage: autoLanguageHint,
+        suggestedTitle: hit.title || query,
+        lineCount: clipped.length,
+        effectiveDurationSec: maxWin,
+        errorCode: '',
+        errorMessage: '',
+        providerErrors: []
+      });
+      notify(`Lirik resmi LRCLIB ditemukan (${clipped.length} baris)!`, 'success');
+    } finally {
+      setLrclibSearching(false);
+    }
+  };
 
   // Auto-run transcription when entering 'sound-only' with an untranscribed loaded audio file
   useEffect(() => {
@@ -809,7 +896,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
       if (inputMode === 'sound-only') {
         notify(`Audio "${file.name}" (${formatSecToMMSS(decoded.duration)}) dimuat. Memulai deteksi lirik otomatis...`, 'info');
         const offset = parseTimestampToSec(startOffsetInput, Math.max(0, decoded.duration - 1));
-        triggerSoundOnlyTranscription(decoded, offset, autoMaxClipSec, autoLanguageHint, file.name);
+        triggerSoundOnlyTranscription(decoded, offset, autoMaxClipSec, autoLanguageHint, file.name, rawBuf);
       } else {
         notify(`Audio "${file.name}" dimuat (${formatSecToMMSS(decoded.duration)}).`, 'success');
       }
@@ -1176,11 +1263,39 @@ export function LyricMotionView({ onBack, onShowToast }) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-400 text-black border border-black rounded-md text-[11px] font-black uppercase">
                     <Sparkles className="w-3.5 h-3.5" />
-                    Auto-Deteksi Lirik Multi-Bahasa
+                    AI LOKAL UNLIMITED • TANPA API KEY • 99+ BAHASA
                   </span>
                   <span className="text-[11px] font-bold text-slate-800">
                     {audioFileName ? `${audioFileName} (${formatSecToMMSS(soundOnlyWindowSec)})` : 'Belum ada file sound'}
                   </span>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-black uppercase text-slate-800 mb-1.5">
+                    Mesin Deteksi Lirik Otomatis (Gratis & Tanpa Batas Harian)
+                  </label>
+                  <div className="grid grid-cols-1 gap-2">
+                    {SOUND_ENGINE_OPTIONS.map((opt) => {
+                      const active = soundEngineChoice === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSoundEngineChoice(opt.id)}
+                          className={`min-h-[44px] p-2.5 rounded-xl border-2 border-black text-left transition-all ${
+                            active
+                              ? 'bg-[#050507] text-white shadow-[3px_3px_0px_#34d399]'
+                              : 'bg-white hover:bg-slate-100 text-slate-900'
+                          }`}
+                        >
+                          <div className="text-xs font-black">{opt.label}</div>
+                          <div className={`text-[11px] font-medium mt-0.5 ${active ? 'text-slate-300' : 'text-slate-700'}`}>
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -1193,7 +1308,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                       onChange={(e) => setAutoLanguageHint(e.target.value)}
                       className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
                     >
-                      <option value="auto">Auto-Deteksi (Semua Bahasa)</option>
+                      <option value="auto">Auto-Deteksi (99+ Bahasa)</option>
                       <option value="id">Bahasa Indonesia</option>
                       <option value="en">English</option>
                       <option value="ja">Japanese</option>
@@ -1226,9 +1341,9 @@ export function LyricMotionView({ onBack, onShowToast }) {
                       onChange={(e) => setAutoMaxClipSec(Number(e.target.value))}
                       className="w-full min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-bold text-slate-900"
                     >
-                      <option value={28}>28 Detik (1 Chunk Cepat)</option>
-                      <option value={56}>56 Detik (2 Chunk)</option>
-                      <option value={84}>84 Detik (3 Chunk)</option>
+                      <option value={28}>28 Detik (Cepat)</option>
+                      <option value={56}>56 Detik</option>
+                      <option value={84}>84 Detik</option>
                     </select>
                   </div>
                 </div>
@@ -1257,6 +1372,25 @@ export function LyricMotionView({ onBack, onShowToast }) {
                   )}
                 </div>
 
+                {/* Optional Instant Free LRCLIB Synced Lyrics Lookup */}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={lrclibQueryTitle}
+                    onChange={(e) => setLrclibQueryTitle(e.target.value)}
+                    placeholder="Opsional: Ketik Judul Lagu untuk tarik Lirik Resmi LRCLIB (Gratis)..."
+                    className="flex-1 min-h-[44px] px-3 bg-white border-2 border-black rounded-xl text-xs font-medium text-slate-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={lrclibSearching}
+                    onClick={handleManualLrclibLookup}
+                    className="min-h-[44px] px-3.5 py-2 bg-[#E0F2FE] hover:bg-[#BAE6FD] border-2 border-black rounded-xl text-xs font-black text-slate-900 shrink-0"
+                  >
+                    {lrclibSearching ? 'Mencari...' : 'Cari Lirik Resmi (LRCLIB)'}
+                  </button>
+                </div>
+
                 {/* Real-Time Detected Lyrics Card */}
                 <div className="p-3 bg-white border-2 border-black rounded-xl space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1265,7 +1399,7 @@ export function LyricMotionView({ onBack, onShowToast }) {
                     </span>
                     {transcribeStatus === 'success' && (
                       <span className="px-2.5 py-1 bg-emerald-100 text-emerald-950 border border-emerald-500 rounded-md text-[11px] font-black">
-                        LIRIK TERDETEKSI • {transcribeMeta.lineCount} Baris • {(transcribeMeta.detectedLanguage || 'auto').toUpperCase()} • {formatSecToMMSS(soundOnlyWindowSec)}
+                        TERDETEKSI ({transcribeMeta.lineCount} Baris • Engine: {transcribeMeta.provider || 'local-whisper'} • Durasi: {formatSecToMMSS(soundOnlyWindowSec)})
                       </span>
                     )}
                   </div>

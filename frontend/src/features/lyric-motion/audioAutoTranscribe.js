@@ -1,5 +1,7 @@
 import { clamp } from './motionPhysics.js';
 import { formatSecToMMSS } from './audioAnalyzer.js';
+import { runLocalWhisperTranscription } from './localWhisperClient.js';
+import { searchSyncedLyricsLrcLib } from './lrclibLookup.js';
 
 export const MAX_CHUNK_SEC = 28;
 export const TRANSCRIBE_SAMPLE_RATE = 16000;
@@ -26,7 +28,6 @@ function writeAscii(view, offset, str) {
 /**
  * Downmixes and resamples an AudioBuffer segment into 16000 Hz 16-bit Mono PCM WAV Base64
  * with gentle ~120 Hz vocal-clarity high-pass filtering and peak normalization (`0.92`).
- * Does not mutate the user's original playback AudioBuffer.
  */
 export function encodeAudioSegmentToMonoWavBase64(
   audioBuffer,
@@ -52,7 +53,6 @@ export function encodeAudioSegmentToMonoWavBase64(
   const outSamples = Math.max(800, Math.floor((srcLen / srcRate) * targetSampleRate));
   const step = srcLen / outSamples;
 
-  // Step 1: Resample to target rate + apply 1st-order ~120Hz High-Pass Filter for crisp vocal edges
   const filtered = new Float32Array(outSamples);
   const dt = 1 / targetSampleRate;
   const rc = 1 / (2 * Math.PI * 120);
@@ -79,7 +79,6 @@ export function encodeAudioSegmentToMonoWavBase64(
     if (abs > maxAbs) maxAbs = abs;
   }
 
-  // Step 2: Gentle Peak Normalization to 0.92 (avoid boosting pure dead-silence static)
   const normGain = maxAbs > 0.015 ? Math.min(4.5, 0.92 / maxAbs) : 1.0;
 
   const pcmBytesLen = outSamples * 2;
@@ -131,32 +130,16 @@ export function formatTranscribedLinesToLrc(lines) {
     .join('\n');
 }
 
-/**
- * Automatically slices uploaded audio `[startOffsetSec .. startOffsetSec + totalWindowSec]`
- * into 28s chunks, encodes 16kHz HPF mono WAVs, dispatches to dual Whisper+Gemini backend,
- * and returns exact vocal timestamps + formatted `.LRC` WITHOUT ANY dummy fallback lyrics.
- */
-export async function autoDetectLyricsFromAudio({
+async function tryCloudTranscriptionChunks({
   audioBuffer,
-  startOffsetSec = 0,
-  targetWindowSec = 45,
-  languageHint = 'auto',
-  endpoint = '/api/chat',
-  fetchImpl = typeof fetch === 'function' ? fetch : null,
-  signal = null,
-  onProgress = null
-} = {}) {
-  if (!audioBuffer) {
-    throw new Error('Audio belum tersedia untuk dideteksi.');
-  }
-  if (!fetchImpl) {
-    throw new Error('Koneksi fetch tidak tersedia di lingkungan ini.');
-  }
-
-  const remainingAudio = Math.max(1, audioBuffer.duration - Math.max(0, Number(startOffsetSec) || 0));
-  const effectiveDuration = Math.min(remainingAudio, Math.max(2, Number(targetWindowSec) || remainingAudio));
-
-  // Build chunk ranges of max 28 seconds each
+  startOffsetSec,
+  effectiveDuration,
+  languageHint,
+  endpoint,
+  fetchImpl,
+  signal,
+  onProgress
+}) {
   const chunks = [];
   let cursor = 0;
   while (cursor < effectiveDuration - 0.4) {
@@ -175,27 +158,11 @@ export async function autoDetectLyricsFromAudio({
   let suggestedTitle = '';
 
   for (let i = 0; i < chunks.length; i += 1) {
-    if (signal?.aborted) {
-      throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
-    }
-
+    if (signal?.aborted) throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
     const ch = chunks[i];
-    onProgress?.(
-      Math.round((i / Math.max(1, chunks.length)) * 80) + 5,
-      `Memproses audio 16kHz (Chunk ${i + 1}/${chunks.length})...`
-    );
+    onProgress?.(Math.round((i / Math.max(1, chunks.length)) * 75) + 10, `Mencoba Cloud Boost (Chunk ${i + 1}/${chunks.length})...`);
 
     const wav = encodeAudioSegmentToMonoWavBase64(audioBuffer, ch.absOffset, ch.duration, TRANSCRIBE_SAMPLE_RATE);
-
-    if (signal?.aborted) {
-      throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
-    }
-
-    onProgress?.(
-      Math.round(((i + 0.5) / Math.max(1, chunks.length)) * 85) + 10,
-      `Mendeteksi lirik (Chunk ${i + 1}/${chunks.length})...`
-    );
-
     const res = await fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -214,13 +181,9 @@ export async function autoDetectLyricsFromAudio({
     if (!res.ok || !data || data.ok === false || data.success === false) {
       return {
         ok: false,
-        status: 'error',
+        shouldFallbackToLocal: true,
         code: data?.code || `HTTP_${res.status}`,
-        message: data?.message || `Server transkripsi mengembalikan status ${res.status}.`,
-        providerErrors: Array.isArray(data?.providerErrors) ? data.providerErrors : [],
-        effectiveDurationSec: Number(effectiveDuration.toFixed(3)),
-        lines: [],
-        lrcText: ''
+        message: data?.message || ''
       };
     }
 
@@ -244,39 +207,169 @@ export async function autoDetectLyricsFromAudio({
     }
   }
 
-  onProgress?.(98, 'Menyinkronkan kecepatan ketik ke vokal...');
+  return {
+    ok: allLines.length > 0,
+    shouldFallbackToLocal: allLines.length === 0,
+    provider: providerUsed,
+    detectedLanguage,
+    suggestedTitle,
+    lines: allLines
+  };
+}
 
-  if (allLines.length === 0) {
+/**
+ * 3-Tier Unlimited Hybrid Lyric Detection Router:
+ * - Tier 1: Optional keyless LRCLIB lookup when track title + exact full-song duration match (<= 12s)
+ * - Tier 2: Unlimited Client-Side Browser Whisper AI (`onnx-community/whisper-tiny` or `whisper-base`)
+ * - Tier 3: Optional Multi-Key Cloud Boost (`/api/chat`) that seamlessly falls back to Local Whisper if unavailable/429.
+ */
+export async function autoDetectLyricsFromAudio({
+  audioBuffer,
+  startOffsetSec = 0,
+  targetWindowSec = 45,
+  languageHint = 'auto',
+  engineMode = 'unlimited-local', // 'unlimited-local' | 'auto-hybrid'
+  modelQuality = 'fast', // 'fast' | 'accurate'
+  trackTitle = '',
+  trackArtist = '',
+  endpoint = '/api/chat',
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+  localWhisperFn = runLocalWhisperTranscription,
+  lrclibFn = searchSyncedLyricsLrcLib,
+  signal = null,
+  onProgress = null
+} = {}) {
+  if (!audioBuffer) {
+    throw new Error('Audio belum tersedia untuk dideteksi.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
+  }
+
+  const safeOffset = Math.max(0, Number(startOffsetSec) || 0);
+  const remainingAudio = Math.max(1.5, audioBuffer.duration - safeOffset);
+  const effectiveDuration = Number(Math.min(remainingAudio, Math.max(2, Number(targetWindowSec) || remainingAudio)).toFixed(3));
+
+  // Tier 1: Quick keyless LRCLIB lookup ONLY when metadata/title exists & duration is full-track safe (<= 12s)
+  if (trackTitle && safeOffset < 1.5 && typeof lrclibFn === 'function') {
+    try {
+      onProgress?.(4, 'Memeriksa katalog lirik tersinkron LRCLIB...');
+      const lrcHit = await lrclibFn({
+        title: trackTitle,
+        artist: trackArtist,
+        audioDurationSec: audioBuffer.duration,
+        fetchImpl
+      });
+      if (signal?.aborted) throw new DOMException('Transkripsi dibatalkan.', 'AbortError');
+      if (lrcHit?.found && Array.isArray(lrcHit.lines) && lrcHit.lines.length > 0) {
+        const clipped = lrcHit.lines
+          .filter((l) => l.start < effectiveDuration)
+          .map((l) => ({
+            ...l,
+            end: Math.min(effectiveDuration, l.end),
+            source: 'auto-transcribed'
+          }));
+        if (clipped.length > 0) {
+          onProgress?.(100, 'Lirik tersinkron ditemukan instan dari LRCLIB!');
+          return {
+            ok: true,
+            status: 'success',
+            provider: 'lrclib-synced',
+            detectedLanguage: languageHint,
+            suggestedTitle: lrcHit.title || trackTitle,
+            effectiveDurationSec: effectiveDuration,
+            lineCount: clipped.length,
+            lines: clipped,
+            lrcText: formatTranscribedLinesToLrc(clipped)
+          };
+        }
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
+  }
+
+  // Tier 2/3 Hybrid: If `auto-hybrid`, try cloud first, then fall back cleanly to Local Whisper on ANY error / AI_KEY_MISSING / 429
+  if (engineMode === 'auto-hybrid' && typeof fetchImpl === 'function') {
+    try {
+      const cloudRes = await tryCloudTranscriptionChunks({
+        audioBuffer,
+        startOffsetSec: safeOffset,
+        effectiveDuration,
+        languageHint,
+        endpoint,
+        fetchImpl,
+        signal,
+        onProgress
+      });
+
+      if (cloudRes.ok && cloudRes.lines.length > 0) {
+        const sorted = [...cloudRes.lines].sort((a, b) => a.start - b.start);
+        onProgress?.(100, 'Selesai! Lirik & timestamp siap dirender.');
+        return {
+          ok: true,
+          status: 'success',
+          provider: cloudRes.provider || 'cloud-ai',
+          detectedLanguage: cloudRes.detectedLanguage || languageHint,
+          suggestedTitle: cloudRes.suggestedTitle || trackTitle || 'Sound Track',
+          effectiveDurationSec: effectiveDuration,
+          lineCount: sorted.length,
+          lines: sorted,
+          lrcText: formatTranscribedLinesToLrc(sorted)
+        };
+      }
+      // Seamless handoff without showing red error box
+      onProgress?.(12, 'Cloud key belum aktif / penuh, otomatis beralih ke AI Lokal Unlimited...');
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      onProgress?.(12, 'Menggunakan AI Lokal Unlimited di browser...');
+    }
+  }
+
+  // Tier 1 / Unlimited Primary Engine: Local Browser Whisper Web Worker (0 API Keys, 99+ Languages)
+  const localRes = await localWhisperFn({
+    audioBuffer,
+    startOffsetSec: safeOffset,
+    durationSec: effectiveDuration,
+    languageHint,
+    modelQuality,
+    onProgress,
+    signal
+  });
+
+  if (!localRes || !localRes.ok || !Array.isArray(localRes.lines) || localRes.lines.length === 0) {
     return {
       ok: false,
       status: 'no_vocals',
-      code: 'NO_VOCAL_DETECTED',
-      message: `Tidak terdeteksi vokal nyanyian pada rentang ${formatSecToMMSS(startOffsetSec)} (${effectiveDuration.toFixed(1)}s). Pastikan audio mengandung suara vokal atau geser Start Offset ke bagian lagu.`,
+      code: localRes?.code || 'NO_VOCAL_DETECTED',
+      message: `Tidak terdeteksi vokal nyanyian jelas pada rentang ${formatSecToMMSS(safeOffset)} (${effectiveDuration.toFixed(1)}s). Coba pilih akurasi "Whisper Base" atau geser Start Offset ke bagian lagu yang bervokal.`,
       providerErrors: [],
-      effectiveDurationSec: Number(effectiveDuration.toFixed(3)),
+      effectiveDurationSec: effectiveDuration,
       lines: [],
       lrcText: ''
     };
   }
 
-  allLines.sort((a, b) => a.start - b.start);
-  for (let i = 1; i < allLines.length; i += 1) {
-    if (allLines[i].start < allLines[i - 1].end) {
-      allLines[i - 1].end = Number(Math.max(allLines[i - 1].start + 0.35, allLines[i].start - 0.04).toFixed(3));
-    }
-  }
+  const normalized = localRes.lines
+    .map((l) => ({
+      start: Number(Math.max(0, l.start).toFixed(3)),
+      end: Number(Math.min(effectiveDuration, Math.max(l.start + 0.65, l.end)).toFixed(3)),
+      text: String(l.text || '').trim(),
+      source: 'auto-transcribed'
+    }))
+    .filter((l) => l.text);
 
   onProgress?.(100, 'Selesai! Lirik & timestamp siap dirender.');
 
   return {
-    ok: true,
-    status: 'success',
-    provider: providerUsed || 'dual-ai',
-    detectedLanguage: detectedLanguage || 'auto',
-    suggestedTitle: suggestedTitle || allLines[0]?.text?.split(/\s+/).slice(0, 4).join(' ') || 'Sound Track',
-    effectiveDurationSec: Number(effectiveDuration.toFixed(3)),
-    lineCount: allLines.length,
-    lines: allLines,
-    lrcText: formatTranscribedLinesToLrc(allLines)
+    ok: normalized.length > 0,
+    status: normalized.length > 0 ? 'success' : 'no_vocals',
+    provider: localRes.provider || (modelQuality === 'accurate' ? 'local-whisper-base' : 'local-whisper-tiny'),
+    detectedLanguage: localRes.detectedLanguage || languageHint,
+    suggestedTitle: trackTitle || normalized[0]?.text?.split(/\s+/).slice(0, 4).join(' ') || 'Sound Track',
+    effectiveDurationSec: effectiveDuration,
+    lineCount: normalized.length,
+    lines: normalized,
+    lrcText: formatTranscribedLinesToLrc(normalized)
   };
 }
